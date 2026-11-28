@@ -123,6 +123,11 @@ class CensusIncomplete(RuntimeError):
 class CensusUnstable(CensusIncomplete):
     """Observed membership changed and a fresh sweep is required."""
 
+    def __init__(self, message, category=None):
+        super().__init__(message)
+        self.category = category
+        self.observer = False
+
 
 class TaskState(NamedTuple):
     state: bytes
@@ -361,8 +366,10 @@ def task_descriptors(task, before, identities, volume, volume_id, categorize=Non
             raise CensusIncomplete(f"Live descriptor {fd} could not be classified") from error
     if categorize:
         after = same_task(task, before)
-        if after is None or after.state in EXIT_STATES or descriptor_slots(task, after) != slots:
-            raise CensusUnstable("Descriptor table membership changed")
+        if after is None or after.state in EXIT_STATES:
+            raise CensusUnstable("Descriptor table membership changed", "task-membership")
+        if descriptor_slots(task, after) != slots:
+            raise CensusUnstable("Descriptor table membership changed", "descriptor-table")
         if table is not None:
             table[task.name] = (before.started, tuple(fd.name for fd in slots))
     return found
@@ -385,17 +392,18 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
                 if categorize and scanned and found != entries:
                     # Procfs alone does not establish whether these tasks
                     # share a table. Do not union conflicting observations.
-                    raise CensusUnstable("Publication FD table differed between sibling tasks")
+                    raise CensusUnstable("Publication FD table differed between sibling tasks",
+                                         "sibling-publication-descriptors")
                 found.update(entries)
                 scanned[task.name] = state.started
             elif categorize and state is not None:
                 current_tables[task.name] = (state.started, None)
             elif categorize:
-                raise CensusUnstable("Task membership changed during descriptor census")
+                raise CensusUnstable("Task membership changed during descriptor census", "task-membership")
         after = same_task(process, before)
         if not live_leader(process, after):
             if categorize:
-                raise CensusUnstable("Process exited during descriptor census")
+                raise CensusUnstable("Process exited during descriptor census", "host-process-membership")
             return found
         current = list_live(task_dir, process, after)
         if len(current) != after.threads or not any(task.name == process.name for task in current):
@@ -404,7 +412,7 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
         final = same_task(process, after)
         if not live_leader(process, final):
             if categorize:
-                raise CensusUnstable("Process exited during descriptor census")
+                raise CensusUnstable("Process exited during descriptor census", "host-process-membership")
             return found
         if (final.threads == len(current) and all(
                 state is not None and (state.state in EXIT_STATES or scanned.get(name) == state.started)
@@ -413,7 +421,7 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
                 observed = {name: (state.started, state.state in EXIT_STATES) for name, state in states}
                 expected = {name: (started, slots is None) for name, (started, slots) in current_tables.items()}
                 if observed != expected:
-                    raise CensusUnstable("Task membership changed during descriptor census")
+                    raise CensusUnstable("Task membership changed during descriptor census", "task-membership")
                 if tables is not None:
                     tables.update(current_tables)
             return found
@@ -430,20 +438,67 @@ def diagnostic_sweep(volume, volume_id, categorize):
     for process in before:
         state = task_state(process)
         if state is None:
-            raise CensusUnstable("Process membership changed during descriptor census")
+            raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership")
         live = live_leader(process, state)
         tables = {}
-        found = group_descriptors(process, identities, volume, volume_id, categorize, tables) if live else {}
+        try:
+            found = group_descriptors(process, identities, volume, volume_id, categorize, tables) if live else {}
+        except CensusUnstable as error:
+            error.observer = process.name == str(os.getpid())
+            raise
         final = same_task(process, state)
         if final is None or live_leader(process, final) != live:
-            raise CensusUnstable("Process membership changed during descriptor census")
+            raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership")
         snapshot[int(process.name)] = (state.started, live, tables, found)
-    if processes() != before or publication_identities(volume, categorize) != identities:
-        raise CensusUnstable("Process membership or publication volume changed")
+    if processes() != before:
+        raise CensusUnstable("Process membership or publication volume changed", "host-process-membership")
+    if publication_identities(volume, categorize) != identities:
+        raise CensusUnstable("Process membership or publication volume changed", "publication-volume")
     return identities, snapshot
 
 
-def census_groups(volume, categorize=None, *, deadline=None):
+def census_snapshot_changes(previous, observed):
+    """Classify completed-sweep differences without reporting snapshot values."""
+    old_volume, old_hosts = previous
+    new_volume, new_hosts = observed
+    changes = set()
+    if old_volume != new_volume:
+        changes.add("publication-volume")
+    if old_hosts.keys() != new_hosts.keys():
+        changes.add("host-process-membership")
+    for pid in old_hosts.keys() | new_hosts.keys():
+        old = old_hosts.get(pid)
+        new = new_hosts.get(pid)
+        if old == new:
+            continue
+        old_found = old[3] if old else {}
+        new_found = new[3] if new else {}
+        if pid == os.getpid():
+            changes.add("observer-process")
+        elif not old_found and not new_found:
+            changes.add("host-process-without-observed-publication-handles")
+        if bool(old_found) != bool(new_found):
+            changes.add("relevant-holder-membership")
+        elif old_found != new_found:
+            changes.add("relevant-descriptors")
+        if old is None or new is None:
+            continue
+        if old[:2] != new[:2]:
+            changes.add("process-identity-or-liveness")
+        old_tasks, new_tasks = old[2], new[2]
+        if old_tasks.keys() != new_tasks.keys():
+            changes.add("task-membership")
+        for task in old_tasks.keys() & new_tasks.keys():
+            old_started, old_slots = old_tasks[task]
+            new_started, new_slots = new_tasks[task]
+            if old_started != new_started or (old_slots is None) != (new_slots is None):
+                changes.add("task-membership")
+            if old_slots != new_slots:
+                changes.add("descriptor-table")
+    return sorted(changes)
+
+
+def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None):
     require_host_procfs()
     volume = volume.resolve(strict=True)
     volume_id = identity(volume.stat())
@@ -454,17 +509,29 @@ def census_groups(volume, categorize=None, *, deadline=None):
                 remaining_time(deadline, "observation-timeout")
             try:
                 observed = diagnostic_sweep(volume, volume_id, categorize)
-            except CensusUnstable:
+            except CensusUnstable as error:
                 if deadline is not None:
                     remaining_time(deadline, "observation-timeout")
+                if sweep_diagnostics is not None:
+                    categories = [error.category or "unclassified-instability"]
+                    if error.observer:
+                        categories.append("observer-process")
+                    sweep_diagnostics.append({"interrupted": categories})
                 previous = None
                 continue
+            except CensusIncomplete:
+                if sweep_diagnostics is not None:
+                    sweep_diagnostics.append({"incomplete": True})
+                raise
             if deadline is not None:
                 remaining_time(deadline, "observation-timeout")
             if observed == previous:
                 for pid, (_, _, _, found) in observed[1].items():
                     yield pid, found
                 return
+            if sweep_diagnostics is not None:
+                sweep_diagnostics.append({"mismatch": census_snapshot_changes(previous, observed)}
+                                         if previous is not None else {"baseline": True})
             previous = observed
         raise CensusUnstable("Descriptor census did not stabilize")
     identities = publication_identities(volume, categorize)
@@ -1120,7 +1187,7 @@ def census_policy_self_test():
     print("Portable procfs policy controls passed: restricted mounts, live inspection errors, PID reuse, leader exit, and task disappearance")
 
 
-def census_self_test():
+def census_self_test(*, sweep_diagnostics=None):
     require_host_procfs()
     with tempfile.TemporaryDirectory(prefix="recovery-census-") as directory:
         scratch = Path(directory)
@@ -1172,7 +1239,10 @@ def census_self_test():
         try:
             categorize = lambda relative: diagnostic_category(relative, set())
             with nested.open("rb"), nested.open("rb"), ordinary.open("r+b"):
-                rows = lifetime_rows(census_groups(volume, categorize), bytes(32))["rows"]
+                groups = census_groups(volume, categorize, sweep_diagnostics=sweep_diagnostics)
+                rows = lifetime_rows(groups, bytes(32))["rows"]
+                if sweep_diagnostics is not None:
+                    sweep_diagnostics.clear()
                 assert len(rows) == 3 and {row["pid"] for row in rows} == {os.getpid()}
                 assert len({row["descriptor"] for row in rows if row["category"] == "hero"}) == 2
                 assert [row["access"] for row in rows if row["category"] == "other-uploads"] == ["read-write"]
@@ -1472,6 +1542,126 @@ def descriptor_table_self_test(scratch, categorize):
     rejected_diagnostic(lambda: census(slow_churn, clock() + 0.03), "observation-timeout")
 
 
+def census_stability_diagnostics_self_test(volume, categorize):
+    observer = os.getpid()
+    other = observer + 1
+    rows = {("3", (1, 2), os.O_RDONLY): (("hero", None), "file", False, 100),
+            ("4", (1, 2), os.O_RDONLY): (("hero", None), "file", False, 100),
+            ("5", (1, 3), os.O_RDWR): (("other-uploads", None), "file", False, 100)}
+    tasks = {"11": (100, ("3", "4", "5")), "12": (101, ("3", "4", "5"))}
+    own = (100, True, tasks, rows)
+    inventory = {(1, 1): ("volume-root", None)}
+    stable = (inventory, {observer: own})
+    bystander = (200, True, {"21": (200, ("3",))}, {})
+    cases = (
+        ((inventory, {observer: own, other: bystander}),
+         {"host-process-membership", "host-process-without-observed-publication-handles"}),
+        ((inventory, {observer: own, other: (*bystander[:3], rows)}),
+         {"host-process-membership", "relevant-holder-membership"}),
+        ((inventory, {observer: (*own[:3], {})}), {"observer-process", "relevant-holder-membership"}),
+        ((inventory, {observer: (*own[:3], dict(list(rows.items())[:-1]))}),
+         {"observer-process", "relevant-descriptors"}),
+        ((inventory, {observer: (200, *own[1:])}), {"observer-process", "process-identity-or-liveness"}),
+        ((inventory, {observer: (*own[:2], {"11": tasks["11"]}, rows)}),
+         {"observer-process", "task-membership"}),
+        ((inventory, {observer: (*own[:2], tasks | {"11": (100, ("3", "4", "5", "6"))}, rows)}),
+         {"observer-process", "descriptor-table"}),
+        (({(1, 9): ("volume-root", None)}, {observer: own}), {"publication-volume"}),
+    )
+    namespace = census_groups.__globals__
+    with patch.dict(namespace, require_host_procfs=lambda: None):
+        # Alternate complete snapshots in both directions so appearance and
+        # disappearance are classified and no rows from an unstable pair escape.
+        for changed, categories in cases:
+            attempts = []
+            with patch.dict(namespace, diagnostic_sweep=Mock(side_effect=[stable, changed] * 2)):
+                groups = census_groups(volume, categorize, sweep_diagnostics=attempts)
+                expect_incomplete(lambda: next(groups), "Descriptor census did not stabilize")
+            assert attempts == [{"baseline": True}] + [{"mismatch": sorted(categories)}] * 3
+
+        interrupted = CensusUnstable("private-path-sentinel", "descriptor-table")
+        interrupted.observer = True
+        attempts = []
+        sweeps = Mock(side_effect=[stable, interrupted, stable, stable])
+        with patch.dict(namespace, diagnostic_sweep=sweeps):
+            groups = census_groups(volume, categorize, sweep_diagnostics=attempts)
+            report = lifetime_rows(groups, bytes(32))
+        assert report["total"] == 3 and report["omitted"] == 0 and sweeps.call_count == 4
+        assert attempts == [{"baseline": True}, {"interrupted": ["descriptor-table", "observer-process"]},
+                            {"baseline": True}]
+
+        changed, categories = cases[0]
+        baseline = {"baseline": True}
+        mismatch = {"mismatch": sorted(categories)}
+        failure = CensusIncomplete("synthetic path: /fixture/private-proc/123/fd")
+        for prior, expected in (([], []), ([stable], [baseline]), ([stable, changed], [baseline, mismatch])):
+            attempts = []
+            sweeps = Mock(side_effect=[*prior, failure, stable])
+            with patch.dict(namespace, diagnostic_sweep=sweeps):
+                try:
+                    next(census_groups(volume, categorize, sweep_diagnostics=attempts))
+                except CensusIncomplete as error:
+                    assert error is failure
+                else:
+                    raise AssertionError("Hard incomplete sweep yielded a result")
+            assert attempts == [*expected, {"incomplete": True}]
+            assert sweeps.call_count == len(prior) + 1
+
+        interruption = {"interrupted": ["descriptor-table", "observer-process"]}
+        attempts = []
+        sweeps = Mock(side_effect=[interrupted, interrupted, stable, stable])
+        with patch.dict(namespace, diagnostic_sweep=sweeps):
+            groups = census_groups(volume, categorize, sweep_diagnostics=attempts)
+            assert lifetime_rows(groups, bytes(32))["total"] == 3
+        assert sweeps.call_count == 4 and attempts == [interruption, interruption, baseline]
+
+        attempts = []
+        sweeps = Mock(side_effect=[interrupted] * 4)
+        with patch.dict(namespace, diagnostic_sweep=sweeps):
+            groups = census_groups(volume, categorize, sweep_diagnostics=attempts)
+            expect_incomplete(lambda: next(groups), "Descriptor census did not stabilize")
+        assert sweeps.call_count == 4 and attempts == [interruption] * 4
+
+
+def census_failure_reporting_self_test():
+    attempts = [{"baseline": True}, {"mismatch": ["relevant-descriptors"]}, {"incomplete": True}]
+    failure = CensusIncomplete("synthetic path: /fixture/private-proc/123/fd/gallery.jpg")
+
+    def check(stderr):
+        def fail(*, sweep_diagnostics):
+            sweep_diagnostics.extend(attempts)
+            raise failure
+
+        with patch.dict(main.__globals__, census_self_test=fail), \
+                patch.object(sys, "argv", ["fixture", "census-self-test"]), patch.object(sys, "stderr", stderr):
+            assert main() == 1
+
+    with tempfile.TemporaryFile() as stderr:
+        check(stderr)
+        stderr.seek(0)
+        lines = stderr.read().splitlines()
+    assert len(lines) == 1 and len(lines[0]) < DIAGNOSTIC_BYTES
+    prefix = b"Census self-test failed: "
+    assert lines[0].startswith(prefix)
+    assert json.loads(lines[0][len(prefix):]) == {"failure": "incomplete-census", "attempts": attempts}
+    check(stderr)  # Closed stream.
+    check(None)  # The interpreter can omit stderr when its descriptor is closed.
+    with open(os.devnull, "rb") as readonly:
+        check(readonly)
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0), os.fdopen(write_fd, "wb", buffering=0) as blocked:
+        os.set_blocking(write_fd, False)
+        try:
+            while True:
+                os.write(write_fd, b"x" * 512)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write_fd, True)
+        check(blocked)
+        assert os.get_blocking(write_fd)
+
+
 def wire_report(request, *, application=None, data=None):
     now = clock_ns()
     scan = {"total": 0, "omitted": 0, "rows": []} if data is None else data
@@ -1666,6 +1856,8 @@ def lifetime_self_test():
             assert report["total"] == DIAGNOSTIC_ROWS + 2 and report["omitted"] == 2 and not report["complete"]
         descriptor_race_self_test(volume, category)
         descriptor_table_self_test(volume / "descriptor-table", category)
+        census_stability_diagnostics_self_test(volume, category)
+        census_failure_reporting_self_test()
         report_freshness_self_test(volume)
         transport_self_test(volume)
 
@@ -1808,7 +2000,19 @@ def main():
     elif args.mode == "archive-truncation":
         expect_truncated(args.path)
     elif args.mode == "census-self-test":
-        census_self_test()
+        attempts = []
+        try:
+            census_self_test(sweep_diagnostics=attempts)
+        except CensusIncomplete as error:
+            if sys.stderr is not None:
+                failure = "unstable-census" if isinstance(error, CensusUnstable) else "incomplete-census"
+                report = {"failure": failure, "attempts": attempts}
+                try:
+                    write_line(sys.stderr, ("Census self-test failed: " + json.dumps(report)).encode("ascii"),
+                               clock() + 0.25, "diagnostic-error-delivery-timeout")
+                except (DiagnosticError, OSError, ValueError):
+                    pass
+            return 1
     elif args.mode == "lifetime-self-test":
         lifetime_self_test()
     elif args.mode == "lifetime-scan":
