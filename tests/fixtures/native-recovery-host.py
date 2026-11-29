@@ -1481,10 +1481,10 @@ def descriptor_table_self_test(scratch, categorize):
             descriptor(left, first)
         return iter(entries)
 
-    def census(iterdir, deadline=None):
+    def census(iterdir, deadline=None, sweep_diagnostics=None):
         with patch.dict(census_groups.__globals__, PROC=proc, require_host_procfs=lambda: None), \
                 patch.object(os, "O_PATH", 0o10000000, create=True), patch.object(Path, "iterdir", iterdir):
-            return list(census_groups(volume, categorize, deadline=deadline))
+            return list(census_groups(volume, categorize, deadline=deadline, sweep_diagnostics=sweep_diagnostics))
 
     assert list(census(opened_after_listing)[0][1])[0][1] == identity(first.stat())
     task(leader, 2, 100)
@@ -1503,6 +1503,30 @@ def descriptor_table_self_test(scratch, categorize):
     assert list(census(reused_between_threads)[0][1]) == [("3", identity(second.stat()), os.O_WRONLY)]
 
     other = proc / "400"
+    parked = scratch / "parked-process"
+    task(parked, 1, 200)
+    parked_thread = parked / "task/400"
+    task(parked_thread, 1, 200)
+    (parked_thread / "fd").mkdir()
+    # Process creation or exit during a sweep must invalidate that sweep.
+    for exits in (False, True):
+        changed = False
+
+        def move_after_process_listing(path):
+            nonlocal changed
+            entries = list(real_iterdir(path))
+            if path == proc and not changed:
+                changed = True
+                if exits:
+                    other.rename(parked)
+                else:
+                    parked.rename(other)
+            return iter(entries)
+
+        attempts = []
+        rows = census(move_after_process_listing, sweep_diagnostics=attempts)
+        assert [pid for pid, found in rows if found] == [321]
+        assert attempts == [{"interrupted": ["host-process-membership"]}, {"baseline": True}]
 
     def added_process_and_thread(path):
         entries = list(real_iterdir(path))
@@ -1542,6 +1566,85 @@ def descriptor_table_self_test(scratch, categorize):
     rejected_diagnostic(lambda: census(slow_churn, clock() + 0.03), "observation-timeout")
 
 
+def departing_holder_self_test(scratch, categorize, *, reuse_slot):
+    volume = scratch / "volume"
+    uploads = volume / "uploads"
+    uploads.mkdir(parents=True)
+    (volume / "blog.db").touch()
+    publication = uploads / "fixture"
+    publication.touch()
+    unrelated = scratch / "unrelated"
+    unrelated.touch()
+    proc = scratch / "proc"
+    holder, bystander = proc / "321", proc / "322"
+    for process in (holder, bystander):
+        thread = process / "task" / process.name
+        (thread / "fd").mkdir(parents=True)
+        fields = [b"0"] * 20
+        fields[0], fields[17], fields[19] = b"S", b"1", process.name.encode()
+        for entry in (process, thread):
+            (entry / "stat").write_bytes(b"0 (fixture) " + b" ".join(fields))
+
+    slot = holder / "task/321/fd/7"
+    fdinfo = holder / "task/321/fdinfo"
+    fdinfo.mkdir()
+    (fdinfo / "7").write_text("flags:\t00\n")
+    if reuse_slot:
+        slot.symlink_to(unrelated)
+
+    parked = scratch / "departed"
+    completed = []
+    real_iterdir, real_stat = Path.iterdir, Path.stat
+    real_sweep = diagnostic_sweep
+
+    def observe(volume, volume_id, categorize):
+        if not holder.exists():
+            result = real_sweep(volume, volume_id, categorize)
+            assert 321 not in result[1]
+            completed.append(False)
+            parked.rename(holder)
+            return result
+
+        def open_after_inspection(path):
+            entries = list(real_iterdir(path))
+            if path == bystander / "task/322/fd" and not slot.is_symlink():
+                # The holder sorts before the bystander and has been inspected.
+                slot.symlink_to(publication)
+            return iter(entries)
+
+        def reuse_during_inspection(path, *args, **kwargs):
+            info = real_stat(path, *args, **kwargs)
+            if path == slot and kwargs.get("follow_symlinks", True) and slot.readlink() == unrelated:
+                slot.unlink()
+                slot.symlink_to(publication)
+                # Model metadata already obtained for an unrelated FD on a
+                # different device, regardless of the fixture's filesystem.
+                fields = list(info)
+                fields[stat.ST_DEV] = volume_id[0] + 1
+                return os.stat_result(fields)
+            return info
+
+        with (patch.object(Path, "stat", reuse_during_inspection) if reuse_slot else
+              patch.object(Path, "iterdir", open_after_inspection)):
+            result = real_sweep(volume, volume_id, categorize)
+        assert slot.readlink() == publication and result[1][321][3] == {}
+        assert result[1][321][2]["321"][1] == (("7",) if reuse_slot else ())
+        completed.append(True)
+        holder.rename(parked)
+        parked_slot = parked / "task/321/fd/7"
+        parked_slot.unlink()
+        if reuse_slot:
+            parked_slot.symlink_to(unrelated)
+        return result
+
+    namespace = census_groups.__globals__
+    with patch.dict(namespace, PROC=proc, require_host_procfs=lambda: None, diagnostic_sweep=observe), \
+            patch.object(os, "O_PATH", 0o10000000, create=True):
+        groups = census_groups(volume, categorize)
+        expect_incomplete(lambda: next(groups), "Descriptor census did not stabilize")
+    assert completed == [True, False, True, False]
+
+
 def census_stability_diagnostics_self_test(volume, categorize):
     observer = os.getpid()
     other = observer + 1
@@ -1562,6 +1665,8 @@ def census_stability_diagnostics_self_test(volume, categorize):
         ((inventory, {observer: (*own[:3], dict(list(rows.items())[:-1]))}),
          {"observer-process", "relevant-descriptors"}),
         ((inventory, {observer: (200, *own[1:])}), {"observer-process", "process-identity-or-liveness"}),
+        ((inventory, {observer: (100, False, {}, {})}),
+         {"observer-process", "process-identity-or-liveness", "relevant-holder-membership", "task-membership"}),
         ((inventory, {observer: (*own[:2], {"11": tasks["11"]}, rows)}),
          {"observer-process", "task-membership"}),
         ((inventory, {observer: (*own[:2], tasks | {"11": (100, ("3", "4", "5", "6"))}, rows)}),
@@ -1856,6 +1961,8 @@ def lifetime_self_test():
             assert report["total"] == DIAGNOSTIC_ROWS + 2 and report["omitted"] == 2 and not report["complete"]
         descriptor_race_self_test(volume, category)
         descriptor_table_self_test(volume / "descriptor-table", category)
+        departing_holder_self_test(volume / "late-holder", category, reuse_slot=False)
+        departing_holder_self_test(volume / "reused-holder-slot", category, reuse_slot=True)
         census_stability_diagnostics_self_test(volume, category)
         census_failure_reporting_self_test()
         report_freshness_self_test(volume)
