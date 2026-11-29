@@ -731,23 +731,10 @@ printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Historical: `%s
     "$candidate_sha" "$historical_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
 docker_root=$(docker info --format '{{.DockerRootDir}}')
-sample_usage() {
-    local filesystem=$1 location=$2 used free inodes ifree
-    read -r used free < <(sudo -n df -P -B1 "$location" | awk 'NR == 2 { print $3, $4 }') || return 1
-    read -r inodes ifree < <(sudo -n df -Pi "$location" | awk 'NR == 2 { print $3, $4 }') || return 1
-    printf '%s %s %s %s %s\n' "$filesystem" "$used" "$free" "$inodes" "$ifree"
-}
+source "$here/fixtures/native-recovery-sampler.sh"
 sample_usage docker "$docker_root" > "$scratch/usage"
 sample_usage artifacts "$scratch" >> "$scratch/usage"
-(
-    trap - EXIT INT TERM
-    while sleep 1; do
-        if ! sample_usage docker "$docker_root" || ! sample_usage artifacts "$scratch"; then
-            touch "$scratch/usage-incomplete"
-            exit 1
-        fi
-    done
-) >> "$scratch/usage" &
+monitor_usage "$docker_root" "$scratch" >> "$scratch/usage" &
 monitor=$!
 
 # The only build inputs are the clean pinned source checkouts, not the harness.

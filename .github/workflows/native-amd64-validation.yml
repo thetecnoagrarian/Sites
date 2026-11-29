@@ -4,16 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       target_revision:
-        description: "Full 40-character application commit SHA to validate or rehearse."
+        description: "Full target commit SHA. For census, enter the exact experiment workflow revision."
         required: true
         type: string
 
       suite:
-        description: "Validation runs the existing native gate. Recovery rehearses the requested FFG/TTA candidate."
+        description: "Choose native validation, recovery rehearsal, or the census-only experiment."
         type: choice
         options:
           - validation
           - recovery
+          - census
         default: validation
 
 permissions:
@@ -25,7 +26,7 @@ concurrency:
 
 jobs:
   validate-native-amd64:
-    if: ${{ inputs.suite != 'recovery' }}
+    if: ${{ inputs.suite == 'validation' }}
     name: Validate native Linux musl AMD64 candidate
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -840,6 +841,30 @@ jobs:
             echo
             echo "Production deployment remains blocked."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  census-only:
+    name: Compare quiet and sampler-active host censuses
+    if: ${{ inputs.suite == 'census' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TARGET_REVISION: ${{ inputs.target_revision }}
+    steps:
+      - name: Require the pinned experiment revision
+        run: |
+          if [[ ! "$TARGET_REVISION" =~ ^[0-9a-f]{40}$ || "$TARGET_REVISION" != "$GITHUB_SHA" ]]; then
+            echo '::error::Census target must be the exact dispatched workflow commit'
+            exit 1
+          fi
+
+      - name: Checkout the pinned census experiment
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_revision }}
+          persist-credentials: false
+
+      - name: Run both census conditions
+        run: bash tests/native-amd64-census.sh
 
   rehearse-recovery:
     name: Rehearse isolated recovery on native Linux AMD64

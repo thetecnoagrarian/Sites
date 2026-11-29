@@ -515,6 +515,21 @@ drops subsequent writes. Successful file and directory synchronization calls
 establish behavior on the runner filesystem. Physical power-loss durability
 requires separate evidence.
 
+### Census-only runner experiment
+
+The development workflow's manual `census` suite compares the privileged
+procfs self-test once with the project disk sampler absent and once with it
+active on the same GitHub-hosted Ubuntu AMD64 VM. Enter the full reviewed
+experiment commit as `target_revision` and dispatch a ref at that exact commit
+after separate authorization. The job reports both census outcomes and sampler
+cleanup, with no images, containers, or volumes. The sampler measures the
+runner-local Docker filesystem and scratch as in recovery. The active result
+requires a completed sample batch inside the strict census window. Zero such
+batches leaves the contrast inconclusive. A census failure is recorded as an
+observation. Setup, reporting, unexpected fixture, and cleanup failures fail
+the job. A single pair cannot establish the cause of the historical run or
+substitute for a full recovery rehearsal.
+
 ### November 6, 2026 disposable restore evidence
 
 Run `restore-20261106-41ec8a8` restored both sites sequentially into fresh

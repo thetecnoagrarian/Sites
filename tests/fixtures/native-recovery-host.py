@@ -119,14 +119,18 @@ GONE = (FileNotFoundError, ProcessLookupError)
 class CensusIncomplete(RuntimeError):
     """A live task or the procfs view could not be classified."""
 
+    def __init__(self, message, *, events=None):
+        super().__init__(message)
+        self.events = events or {}
+        self.observer = False
+
 
 class CensusUnstable(CensusIncomplete):
     """Observed membership changed and a fresh sweep is required."""
 
-    def __init__(self, message, category=None):
-        super().__init__(message)
+    def __init__(self, message, category=None, *, events=None):
+        super().__init__(message, events=events)
         self.category = category
-        self.observer = False
 
 
 class TaskState(NamedTuple):
@@ -193,7 +197,8 @@ def task_state(task):
 def same_task(task, before):
     after = task_state(task)
     if after is not None and before.started != after.started:
-        raise CensusIncomplete(f"Process identity changed while inspecting {task}")
+        event = "thread-identity-change" if task.parent.name == "task" else "pid-reuse"
+        raise CensusIncomplete(f"Process identity changed while inspecting {task}", events={event: 1})
     return after
 
 
@@ -202,7 +207,8 @@ def live_leader(process, state):
         return False
     if state.state in EXIT_STATES:
         if state.threads > 1:
-            raise CensusIncomplete(f"Leader {process.name} exited with live sibling threads")
+            raise CensusIncomplete(f"Leader {process.name} exited with live sibling threads",
+                                   events={"process-liveness-change": 1})
         return False
     return True
 
@@ -288,13 +294,13 @@ def diagnostic_descriptor(fd, task, info, identities, volume, volume_id, categor
     elif not deleted:
         entry = volume_entry(volume, volume_id, relative)
         if identity(entry) != inode or stat.S_IFMT(entry.st_mode) != stat.S_IFMT(info.st_mode):
-            raise CensusIncomplete("Publication descriptor path identity changed")
+            raise CensusIncomplete("Publication descriptor path identity changed", events={"relevant-descriptors": 1})
     flags, mount = diagnostic_fdinfo(task, fd, inode)
     confirmed = fd.stat()
     if (identity(confirmed) != inode or confirmed.st_nlink != info.st_nlink
             or stat.S_IFMT(confirmed.st_mode) != stat.S_IFMT(info.st_mode)
             or os.readlink(fd) != target or diagnostic_fdinfo(task, fd, inode) != (flags, mount)):
-        raise CensusIncomplete("Descriptor changed during diagnostic inspection")
+        raise CensusIncomplete("Descriptor changed during diagnostic inspection", events={"relevant-descriptors": 1})
     kind = descriptor_kind(info)
     if kind == "directory":
         category = (category[0], None)
@@ -393,7 +399,7 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
                     # Procfs alone does not establish whether these tasks
                     # share a table. Do not union conflicting observations.
                     raise CensusUnstable("Publication FD table differed between sibling tasks",
-                                         "sibling-publication-descriptors")
+                                         "sibling-publication-descriptors", events={"relevant-descriptors": 1})
                 found.update(entries)
                 scanned[task.name] = state.started
             elif categorize and state is not None:
@@ -403,7 +409,9 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
         after = same_task(process, before)
         if not live_leader(process, after):
             if categorize:
-                raise CensusUnstable("Process exited during descriptor census", "host-process-membership")
+                event = "process-disappeared" if after is None else "process-liveness-change"
+                raise CensusUnstable("Process exited during descriptor census", "host-process-membership",
+                                     events={event: 1})
             return found
         current = list_live(task_dir, process, after)
         if len(current) != after.threads or not any(task.name == process.name for task in current):
@@ -412,7 +420,9 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
         final = same_task(process, after)
         if not live_leader(process, final):
             if categorize:
-                raise CensusUnstable("Process exited during descriptor census", "host-process-membership")
+                event = "process-disappeared" if final is None else "process-liveness-change"
+                raise CensusUnstable("Process exited during descriptor census", "host-process-membership",
+                                     events={event: 1})
             return found
         if (final.threads == len(current) and all(
                 state is not None and (state.state in EXIT_STATES or scanned.get(name) == state.started)
@@ -425,7 +435,8 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
                 if tables is not None:
                     tables.update(current_tables)
             return found
-    raise CensusIncomplete(f"Thread visibility for process {process.name} did not stabilize")
+    raise CensusIncomplete(f"Thread visibility for process {process.name} did not stabilize",
+                           events={"task-membership": 1})
 
 
 def diagnostic_sweep(volume, volume_id, categorize):
@@ -438,34 +449,46 @@ def diagnostic_sweep(volume, volume_id, categorize):
     for process in before:
         state = task_state(process)
         if state is None:
-            raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership")
+            raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership",
+                                 events={"process-disappeared": 1})
         live = live_leader(process, state)
         tables = {}
         try:
             found = group_descriptors(process, identities, volume, volume_id, categorize, tables) if live else {}
-        except CensusUnstable as error:
+            final = same_task(process, state)
+            if final is None or live_leader(process, final) != live:
+                event = "process-disappeared" if final is None else "process-liveness-change"
+                raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership",
+                                     events={event: 1})
+        except CensusIncomplete as error:
             error.observer = process.name == str(os.getpid())
             raise
-        final = same_task(process, state)
-        if final is None or live_leader(process, final) != live:
-            raise CensusUnstable("Process membership changed during descriptor census", "host-process-membership")
         snapshot[int(process.name)] = (state.started, live, tables, found)
-    if processes() != before:
-        raise CensusUnstable("Process membership or publication volume changed", "host-process-membership")
+    after = processes()
+    if after != before:
+        old, new = set(before), set(after)
+        raise CensusUnstable("Process membership or publication volume changed", "host-process-membership",
+                             events={"process-appeared": len(new - old), "process-disappeared": len(old - new)})
     if publication_identities(volume, categorize) != identities:
         raise CensusUnstable("Process membership or publication volume changed", "publication-volume")
     return identities, snapshot
 
 
-def census_snapshot_changes(previous, observed):
+def census_snapshot_changes(previous, observed, counts=None):
     """Classify completed-sweep differences without reporting snapshot values."""
     old_volume, old_hosts = previous
     new_volume, new_hosts = observed
     changes = set()
+
+    def note(category):
+        changes.add(category)
+        if counts is not None:
+            counts[category] = min(9999, counts.get(category, 0) + 1)
+
     if old_volume != new_volume:
-        changes.add("publication-volume")
+        note("publication-volume")
     if old_hosts.keys() != new_hosts.keys():
-        changes.add("host-process-membership")
+        note("host-process-membership")
     for pid in old_hosts.keys() | new_hosts.keys():
         old = old_hosts.get(pid)
         new = new_hosts.get(pid)
@@ -474,31 +497,50 @@ def census_snapshot_changes(previous, observed):
         old_found = old[3] if old else {}
         new_found = new[3] if new else {}
         if pid == os.getpid():
-            changes.add("observer-process")
+            note("observer-process")
         elif not old_found and not new_found:
-            changes.add("host-process-without-observed-publication-handles")
+            note("host-process-without-observed-publication-handles")
         if bool(old_found) != bool(new_found):
-            changes.add("relevant-holder-membership")
+            note("relevant-holder-membership")
         elif old_found != new_found:
-            changes.add("relevant-descriptors")
+            note("relevant-descriptors")
+        if counts is not None:
+            if old is None:
+                note("process-appeared")
+            elif new is None:
+                note("process-disappeared")
         if old is None or new is None:
             continue
         if old[:2] != new[:2]:
-            changes.add("process-identity-or-liveness")
+            note("process-identity-or-liveness")
+            if counts is not None:
+                if old[0] != new[0]:
+                    note("pid-reuse")
+                elif old[1] != new[1]:
+                    note("process-liveness-change")
         old_tasks, new_tasks = old[2], new[2]
         if old_tasks.keys() != new_tasks.keys():
-            changes.add("task-membership")
+            note("task-membership")
         for task in old_tasks.keys() & new_tasks.keys():
             old_started, old_slots = old_tasks[task]
             new_started, new_slots = new_tasks[task]
             if old_started != new_started or (old_slots is None) != (new_slots is None):
-                changes.add("task-membership")
+                note("task-membership")
             if old_slots != new_slots:
-                changes.add("descriptor-table")
+                note("descriptor-table")
     return sorted(changes)
 
 
-def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None):
+def census_attempt_details(error):
+    counts = {category: min(9999, count) for category, count in error.events.items() if count}
+    if error.observer:
+        counts["observer-process"] = 1
+    if isinstance(error, CensusUnstable):
+        counts[error.category or "unclassified-instability"] = 1
+    return {"phase": "within-sweep", "counts": counts}
+
+
+def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None, experiment=False):
     require_host_procfs()
     volume = volume.resolve(strict=True)
     volume_id = identity(volume.stat())
@@ -516,22 +558,36 @@ def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=N
                     categories = [error.category or "unclassified-instability"]
                     if error.observer:
                         categories.append("observer-process")
-                    sweep_diagnostics.append({"interrupted": categories})
+                    attempt = {"interrupted": categories}
+                    if experiment:
+                        attempt.update(census_attempt_details(error))
+                    sweep_diagnostics.append(attempt)
                 previous = None
                 continue
-            except CensusIncomplete:
+            except CensusIncomplete as error:
                 if sweep_diagnostics is not None:
-                    sweep_diagnostics.append({"incomplete": True})
+                    attempt = {"incomplete": True}
+                    if experiment:
+                        attempt.update(census_attempt_details(error))
+                    sweep_diagnostics.append(attempt)
                 raise
             if deadline is not None:
                 remaining_time(deadline, "observation-timeout")
             if observed == previous:
+                if experiment and sweep_diagnostics is not None:
+                    sweep_diagnostics.append({"matched": True, "phase": "between-sweeps"})
                 for pid, (_, _, _, found) in observed[1].items():
                     yield pid, found
                 return
             if sweep_diagnostics is not None:
-                sweep_diagnostics.append({"mismatch": census_snapshot_changes(previous, observed)}
-                                         if previous is not None else {"baseline": True})
+                if previous is None:
+                    sweep_diagnostics.append({"baseline": True})
+                elif experiment:
+                    counts = {}
+                    mismatch = census_snapshot_changes(previous, observed, counts)
+                    sweep_diagnostics.append({"mismatch": mismatch, "phase": "between-sweeps", "counts": counts})
+                else:
+                    sweep_diagnostics.append({"mismatch": census_snapshot_changes(previous, observed)})
             previous = observed
         raise CensusUnstable("Descriptor census did not stabilize")
     identities = publication_identities(volume, categorize)
@@ -1187,7 +1243,7 @@ def census_policy_self_test():
     print("Portable procfs policy controls passed: restricted mounts, live inspection errors, PID reuse, leader exit, and task disappearance")
 
 
-def census_self_test(*, sweep_diagnostics=None):
+def census_self_test(*, sweep_diagnostics=None, experiment=False, strict_window=None):
     require_host_procfs()
     with tempfile.TemporaryDirectory(prefix="recovery-census-") as directory:
         scratch = Path(directory)
@@ -1239,9 +1295,15 @@ def census_self_test(*, sweep_diagnostics=None):
         try:
             categorize = lambda relative: diagnostic_category(relative, set())
             with nested.open("rb"), nested.open("rb"), ordinary.open("r+b"):
-                groups = census_groups(volume, categorize, sweep_diagnostics=sweep_diagnostics)
-                rows = lifetime_rows(groups, bytes(32))["rows"]
-                if sweep_diagnostics is not None:
+                groups = census_groups(volume, categorize, sweep_diagnostics=sweep_diagnostics, experiment=experiment)
+                if strict_window is not None:
+                    strict_window.append(time.time_ns() // 1000)
+                try:
+                    rows = lifetime_rows(groups, bytes(32))["rows"]
+                finally:
+                    if strict_window is not None:
+                        strict_window.append(time.time_ns() // 1000)
+                if sweep_diagnostics is not None and not experiment:
                     sweep_diagnostics.clear()
                 assert len(rows) == 3 and {row["pid"] for row in rows} == {os.getpid()}
                 assert len({row["descriptor"] for row in rows if row["category"] == "hero"}) == 2
@@ -1259,8 +1321,112 @@ def census_self_test(*, sweep_diagnostics=None):
             assert str(error) == "Unexpected file type or mount in publication tree"
         else:
             raise AssertionError("Publication census accepted a symlink")
-    print("Linux census controls passed: 6 relevant handles, unrelated handle, 2 injected enumeration errors, "
-          "independent opens across a shared thread table, real leader exit, symlink, and post-close checks")
+    if not experiment:
+        print("Linux census controls passed: 6 relevant handles, unrelated handle, 2 injected enumeration errors, "
+              "independent opens across a shared thread table, real leader exit, symlink, and post-close checks")
+
+
+def sampler_batches_in_census(timing_file, window):
+    if len(window) != 2:
+        return 0
+    with timing_file.open("rb") as stream:
+        payload = stream.read(4097)
+    if len(payload) > 4096 or not payload.endswith(b"\n"):
+        raise DiagnosticError("invalid-sampler-timing")
+    count = 0
+    for row in payload.splitlines():
+        if not re.fullmatch(rb"[0-9]{10}\.[0-9]{6} [0-9]{10}\.[0-9]{6}", row):
+            raise DiagnosticError("invalid-sampler-timing")
+        start, end = (int(value.replace(b".", b"")) for value in row.split())
+        if end < start:
+            raise DiagnosticError("invalid-sampler-timing")
+        # Count only completed batches entirely inside the strict census.
+        count += window[0] <= start <= end <= window[1]
+    return count
+
+
+def experiment_census_self_test(timing_file=None):
+    started = clock_ns()
+    attempts = []
+    window = []
+    try:
+        require_host_procfs()
+    except CensusIncomplete:
+        result, status = "procfs-guard-rejected", 2
+    else:
+        try:
+            census_self_test(sweep_diagnostics=attempts, experiment=True,
+                             strict_window=window if timing_file is not None else None)
+        except CensusUnstable:
+            result, status = "unstable-census", 1
+        except CensusIncomplete:
+            result, status = "incomplete-census", 1
+        else:
+            result, status = "passed", 0
+    report = {"result": result, "duration-ms": (clock_ns() - started) // 1_000_000, "attempts": attempts}
+    try:
+        if timing_file is not None:
+            report["sampler-batches-in-census"] = sampler_batches_in_census(timing_file, window)
+        write_line(sys.stdout, json.dumps(report).encode("ascii"), clock() + 0.25, "diagnostic-error-delivery-timeout")
+    except (DiagnosticError, OSError, ValueError, AttributeError):
+        return 3
+    return status
+
+
+CENSUS_REPORT_CATEGORIES = frozenset((
+    "host-process-membership", "host-process-without-observed-publication-handles", "observer-process",
+    "process-appeared", "process-disappeared", "pid-reuse", "process-identity-or-liveness",
+    "process-liveness-change", "task-membership", "thread-identity-change", "descriptor-table",
+    "relevant-holder-membership", "relevant-descriptors", "sibling-publication-descriptors",
+    "publication-volume", "unclassified-instability",
+))
+
+
+def valid_census_attempt(attempt):
+    if not isinstance(attempt, dict):
+        return False
+    if ((set(attempt) == {"baseline"} and attempt["baseline"] is True)
+            or (attempt == {"matched": True, "phase": "between-sweeps"} and attempt["matched"] is True)):
+        return True
+    for state, phase in (("mismatch", "between-sweeps"), ("interrupted", "within-sweep"),
+                         ("incomplete", "within-sweep")):
+        if set(attempt) != {state, "phase", "counts"} or attempt["phase"] != phase:
+            continue
+        counts, value = attempt["counts"], attempt[state]
+        return (isinstance(counts, dict) and counts.keys() <= CENSUS_REPORT_CATEGORIES
+                and all(type(n) is int and 1 <= n <= 9999 for n in counts.values())
+                and (value is True if state == "incomplete" else isinstance(value, list) and bool(value)
+                     and all(isinstance(name, str) and name in counts for name in value)))
+    return False
+
+
+def census_experiment_result(path, status, condition):
+    results = {"0": {"passed"}, "1": {"unstable-census", "incomplete-census"},
+               "2": {"procfs-guard-rejected"}}
+    if status not in results or condition not in ("quiet", "sampler-active"):
+        return 2
+    try:
+        with path.open("rb") as stream:
+            report = decode_report(stream.read(DIAGNOSTIC_BYTES + 1))
+        expected = {"result", "duration-ms", "attempts"}
+        if condition == "sampler-active":
+            expected.add("sampler-batches-in-census")
+        if (not isinstance(report, dict) or set(report) != expected or report["result"] not in results[status]
+                or type(report["duration-ms"]) is not int or not 0 <= report["duration-ms"] <= 63000
+                or not isinstance(report["attempts"], list) or len(report["attempts"]) > 4
+                or not all(map(valid_census_attempt, report["attempts"]))):
+            return 2
+        attempts = report["attempts"]
+        if status == "0" and (len(attempts) < 2 or attempts[-1].get("matched") is not True
+                              or not ({"baseline", "mismatch"} & attempts[-2].keys())):
+            return 2
+        batches = report.get("sampler-batches-in-census", 1)
+        if type(batches) is not int or not 0 <= batches <= 64:
+            return 2
+        write_line(sys.stdout, json.dumps(report).encode("ascii"), clock() + 0.25, "diagnostic-error-delivery-timeout")
+    except (DiagnosticError, OSError, ValueError, TypeError):
+        return 2
+    return 1 if status == "2" else 3 if batches == 0 else 0
 
 
 
@@ -1481,10 +1647,11 @@ def descriptor_table_self_test(scratch, categorize):
             descriptor(left, first)
         return iter(entries)
 
-    def census(iterdir, deadline=None, sweep_diagnostics=None):
+    def census(iterdir, deadline=None, sweep_diagnostics=None, *, experiment=False):
         with patch.dict(census_groups.__globals__, PROC=proc, require_host_procfs=lambda: None), \
                 patch.object(os, "O_PATH", 0o10000000, create=True), patch.object(Path, "iterdir", iterdir):
-            return list(census_groups(volume, categorize, deadline=deadline, sweep_diagnostics=sweep_diagnostics))
+            return list(census_groups(volume, categorize, deadline=deadline, sweep_diagnostics=sweep_diagnostics,
+                                      experiment=experiment))
 
     assert list(census(opened_after_listing)[0][1])[0][1] == identity(first.stat())
     task(leader, 2, 100)
@@ -1509,7 +1676,7 @@ def descriptor_table_self_test(scratch, categorize):
     task(parked_thread, 1, 200)
     (parked_thread / "fd").mkdir()
     # Process creation or exit during a sweep must invalidate that sweep.
-    for exits in (False, True):
+    for experiment, exits in ((False, False), (False, True), (True, False), (True, True)):
         changed = False
 
         def move_after_process_listing(path):
@@ -1524,9 +1691,15 @@ def descriptor_table_self_test(scratch, categorize):
             return iter(entries)
 
         attempts = []
-        rows = census(move_after_process_listing, sweep_diagnostics=attempts)
+        rows = census(move_after_process_listing, sweep_diagnostics=attempts, experiment=experiment)
         assert [pid for pid, found in rows if found] == [321]
-        assert attempts == [{"interrupted": ["host-process-membership"]}, {"baseline": True}]
+        interruption = {"interrupted": ["host-process-membership"]}
+        expected = [interruption, {"baseline": True}]
+        if experiment:
+            event = "process-disappeared" if exits else "process-appeared"
+            interruption.update(phase="within-sweep", counts={"host-process-membership": 1, event: 1})
+            expected.append({"matched": True, "phase": "between-sweeps"})
+        assert attempts == expected
 
     def added_process_and_thread(path):
         entries = list(real_iterdir(path))
@@ -1767,6 +1940,68 @@ def census_failure_reporting_self_test():
         assert os.get_blocking(write_fd)
 
 
+def census_experiment_reporting_self_test(volume, categorize):
+    observer = os.getpid()
+    reused, exited, appeared = range(observer + 1, observer + 4)
+    own = (1, True, {}, {})
+    stable = ({}, {observer: own, reused: own, exited: own})
+    changed = ({(1, 2): ("volume-root", None)}, {
+        observer: (1, True, {"10": (1, ("9",))}, {}),
+        reused: (2, True, {}, {("7", (1, 2), os.O_RDONLY): "hero"}),
+        exited: (1, False, {}, {}),
+        appeared: own,
+    })
+    scrubbed = CensusIncomplete("/private-fixture/photo.jpg", events={"pid-reuse": 99999})
+    namespace = census_groups.__globals__
+
+    def observe(*, sweep_diagnostics, experiment, strict_window):
+        assert experiment
+        assert strict_window is None
+        list(census_groups(volume, categorize, sweep_diagnostics=sweep_diagnostics, experiment=experiment))
+
+    with tempfile.TemporaryFile() as sink, patch.object(sys, "stdout", sink), \
+            patch.dict(namespace, require_host_procfs=lambda: None, census_self_test=observe,
+                       diagnostic_sweep=Mock(side_effect=[stable, changed, scrubbed])):
+        assert experiment_census_self_test() == 1
+        sink.seek(0)
+        raw = sink.read()
+    assert b"private-fixture" not in raw and b"photo.jpg" not in raw
+    report = json.loads(raw)
+    assert report["result"] == "incomplete-census"
+    baseline, mismatch, incomplete = report["attempts"]
+    assert baseline == {"baseline": True}
+    assert mismatch["phase"] == "between-sweeps"
+    assert all(mismatch["counts"][event] == 1 for event in (
+        "process-appeared", "pid-reuse", "process-liveness-change", "task-membership",
+        "observer-process", "relevant-holder-membership", "publication-volume",
+    ))
+    assert incomplete == {"incomplete": True, "phase": "within-sweep", "counts": {"pid-reuse": 9999}}
+
+    timing = volume / "synthetic-sampler-timing"
+    timing.write_bytes(b"1700000000.000001 1700000000.000002\n"
+                       b"1700000000.000003 1700000000.000005\n"
+                       b"1700000000.000006 1700000000.000008\n")
+    assert sampler_batches_in_census(timing, [1700000000000003, 1700000000000007]) == 1
+    assert sampler_batches_in_census(timing, [1700000000000004, 1700000000000007]) == 0
+    assert sampler_batches_in_census(timing, []) == 0
+    timing.write_bytes(b"/private-fixture/photo.jpg\n")
+    rejected_diagnostic(lambda: sampler_batches_in_census(timing, [1, 2]), "invalid-sampler-timing")
+
+    report_path = volume / "synthetic-census-report"
+    for batches, status in ((0, 3), (1, 0)):
+        report["sampler-batches-in-census"] = batches
+        report_path.write_text(json.dumps(report))
+        with tempfile.TemporaryFile() as sink, patch.object(sys, "stdout", sink):
+            assert census_experiment_result(report_path, "1", "sampler-active") == status
+            sink.seek(0)
+            assert json.load(sink) == report
+    report["attempts"][1]["counts"]["/private-fixture/photo.jpg"] = 1
+    report_path.write_text(json.dumps(report))
+    with tempfile.TemporaryFile() as sink, patch.object(sys, "stdout", sink):
+        assert census_experiment_result(report_path, "1", "sampler-active") == 2
+        assert sink.tell() == 0
+
+
 def wire_report(request, *, application=None, data=None):
     now = clock_ns()
     scan = {"total": 0, "omitted": 0, "rows": []} if data is None else data
@@ -1965,6 +2200,7 @@ def lifetime_self_test():
         departing_holder_self_test(volume / "reused-holder-slot", category, reuse_slot=True)
         census_stability_diagnostics_self_test(volume, category)
         census_failure_reporting_self_test()
+        census_experiment_reporting_self_test(volume, category)
         report_freshness_self_test(volume)
         transport_self_test(volume)
 
@@ -2094,19 +2330,30 @@ def self_test():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("archive", "archive-truncation", "census", "writer-census", "writer-report", "census-self-test",
+                                             "census-experiment-result",
                                              "lifetime", "lifetime-scan", "lifetime-self-test",
                                              "tree", "db-digest", "verify-digest", "uploads", "private", "self-test"))
     parser.add_argument("path", nargs="?", type=Path)
     parser.add_argument("expected", nargs="?")
     parser.add_argument("label", nargs="?")
+    parser.add_argument("--experiment-report", action="store_true")
+    parser.add_argument("--sampler-timing", type=Path)
     args = parser.parse_args()
+    if args.experiment_report and args.mode != "census-self-test":
+        parser.error("--experiment-report requires census-self-test")
+    if args.sampler_timing is not None and not args.experiment_report:
+        parser.error("--sampler-timing requires --experiment-report")
     if args.mode == "self-test":
         self_test()
     elif args.mode == "archive":
         archive_check(args.path)
     elif args.mode == "archive-truncation":
         expect_truncated(args.path)
+    elif args.mode == "census-experiment-result":
+        return census_experiment_result(args.path, args.expected, args.label)
     elif args.mode == "census-self-test":
+        if args.experiment_report:
+            return experiment_census_self_test(args.sampler_timing)
         attempts = []
         try:
             census_self_test(sweep_diagnostics=attempts)
