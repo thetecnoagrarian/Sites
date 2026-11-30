@@ -654,32 +654,171 @@ architecture=$(docker version --format '{{.Server.Arch}}')
 [[ "$architecture" == amd64 || "$architecture" == x86_64 ]] || fail "Docker daemon is not native AMD64"
 mkdir -- "$scratch"
 printf '%s\n' "$tag" > "$scratch/.recovery-run"
-monitor=
 diagnostic_watchdog=
 observed_container= observed_removal_id=
+
+read_usage() {
+    # One foreground command, with no worker or pipeline inside the timeout.
+    sudo -n timeout --foreground -k 1s 5s python3 -c '
+import os
+import sys
+
+for filesystem, path in zip(("docker", "artifacts"), sys.argv[1:]):
+    fs = os.statvfs(path)
+    block = fs.f_frsize or fs.f_bsize
+    print(filesystem, (fs.f_blocks - fs.f_bfree) * block, fs.f_bavail * block,
+          fs.f_files - fs.f_ffree, fs.f_ffree)
+' "$docker_root" "$scratch" 2>/dev/null
+}
+
+record_usage() {
+    local phase=$1 pending status=0
+    # Leave the marker on any failure, including one after the snapshot rename.
+    (set -o noclobber; : > "$scratch/usage-incomplete") || return 1
+    pending=$(mktemp -d "$scratch/usage-pair.XXXXXXXX") || return 1
+    (umask 077; set -o noclobber; read_usage > "$pending/pair") || status=$?
+    if [[ "$status" != 0 ]]; then
+        watchdog_notice 2 'Runner filesystem measurement failed at %s (exit %s)' "$phase" "$status"
+    else
+        usage_snapshot publish "$pending/pair" || {
+            status=$?
+            watchdog_notice 2 'Runner filesystem measurement publication failed at %s (exit %s)' "$phase" "$status"
+        }
+    fi
+    if ! rm -f -- "$pending/pair" || ! rmdir -- "$pending"; then
+        watchdog_notice 2 'Runner filesystem measurement temporary cleanup failed at %s' "$phase"
+        [[ "$status" != 0 ]] || status=1
+    fi
+    [[ "$status" == 0 ]] || return "$status"
+    rm -- "$scratch/usage-incomplete"
+}
+
+usage_snapshot() {
+    timeout --foreground -k 0.2s 2s python3 -c '
+import os
+import re
+import stat
+import sys
+
+directory, action, argument = sys.argv[1:]
+committed = os.path.join(directory, "usage")
+pair_format = rb"docker(?: [0-9]+){4}\nartifacts(?: [0-9]+){4}\n"
+
+def open_regular(path, mode):
+    flags = os.O_RDWR if mode == "r+b" else os.O_RDONLY
+    stream = os.fdopen(os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK), mode)
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        stream.close()
+        raise ValueError("expected regular measurement file")
+    return stream
+
+try:
+    with open_regular(committed, "rb") as snapshot:
+        previous = snapshot.read()
+except FileNotFoundError:
+    if action != "publish":
+        raise
+    previous = b""
+else:
+    if not re.fullmatch(rb"(?:" + pair_format + rb")+", previous):
+        raise ValueError("invalid committed measurement framing")
+
+if action == "publish":
+    with open_regular(argument, "r+b") as staged:
+        pair = staged.read()
+        if not re.fullmatch(pair_format, pair):
+            raise ValueError("invalid measurement pair")
+        # Close and check the complete write before publishing on the same filesystem.
+        staged.seek(0)
+        contents = previous + pair
+        if staged.write(contents) != len(contents):
+            raise OSError("short measurement snapshot write")
+    os.replace(argument, committed)
+else:
+    rows = [tuple(map(int, row.split()[1:])) for row in previous.splitlines()]
+    print("\n## Runner filesystem milestone observations\n")
+    print(f"- Completed measurement pairs: {len(rows) // 2}.")
+    if argument == "yes":
+        print("- The rehearsal ended early or a measurement failed. Only complete recorded pairs are shown.")
+    print("- Maxima and minima are based on milestone samples. Transient peaks between samples may be missed.")
+    for index, filesystem in enumerate(("docker", "artifacts")):
+        used, free, inodes, free_inodes = zip(*rows[index::2])
+        print(f"- {filesystem}: maximum sampled increase {max(used) - used[0]} allocated bytes and "
+              f"{max(inodes) - inodes[0]} inodes; minimum sampled free {min(free)} bytes and {min(free_inodes)} inodes. "
+              f"Maximum sampled allocation {max(used)} bytes and {max(inodes)} used inodes.")
+' "$scratch" "$@" 2>/dev/null
+}
+
 usage_report() {
-    { timeout --foreground -k 0.2s 2s awk '
-            NF == 5 {
-                if (!seen[$1]++) { blocks[$1] = $2; inodes[$1] = $4 }
-                peak_blocks[$1] = ($2 > peak_blocks[$1] ? $2 : peak_blocks[$1])
-                peak_inodes[$1] = ($4 > peak_inodes[$1] ? $4 : peak_inodes[$1])
-                if (!($1 in free) || $3 < free[$1]) free[$1] = $3
-                if (!($1 in ifree) || $5 < ifree[$1]) ifree[$1] = $5
-            }
-            END {
-                print "\n## Runner filesystem high-water observations\n"
-                for (fs in seen)
-                    printf "- %s: peak increase %.0f allocated bytes and %.0f inodes; minimum free %.0f bytes and %.0f inodes.\n", fs, (peak_blocks[fs]-blocks[fs]), (peak_inodes[fs]-inodes[fs]), free[fs], ifree[fs]
-            }
-        ' "$scratch/usage"; } 2>/dev/null
+    local incomplete=no
+    if [[ "$1" != 0 || -e "$scratch/usage-incomplete" ]]; then incomplete=yes; fi
+    usage_snapshot report "$incomplete"
 }
 
 deliver_usage_report() {
     [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] || return 1
-    # Open the destination inside the timed child, since a FIFO can block
-    # before a shell redirection has even completed.
-    { timeout --foreground -k 0.2s 1s bash -c 'printf "%s\n" "$2" >> "$1"' \
-        bash "$GITHUB_STEP_SUMMARY" "$1"; } >/dev/null 2>&1
+    local status=0
+    # The runner reopens this path after the step. All earlier summary writes
+    # have finished, so publish one complete replacement for the runner to read.
+    timeout --foreground -k 0.2s 1s python3 -c '
+import os
+import secrets
+import signal
+import stat
+import sys
+
+def interrupted(*_):
+    raise TimeoutError
+
+signal.signal(signal.SIGTERM, interrupted)
+summary, report = sys.argv[1:]
+directory, name = os.path.split(summary)
+if not os.path.isabs(summary) or not name:
+    sys.exit(1)
+
+try:
+    parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    staged = None
+    try:
+        try:
+            existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except FileNotFoundError:
+            previous = b""
+        else:
+            with os.fdopen(existing, "rb") as source:
+                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                    raise ValueError("expected a regular step summary")
+                previous = source.read()
+
+        # Command substitution stripped the final newline. Keep the old bytes
+        # as a prefix and separate the report even if that prefix has no newline.
+        separator = b"\n" if previous and not previous.endswith(b"\n") else b""
+        contents = previous + separator + report.encode("utf-8") + b"\n"
+        temporary = ".recovery-summary-" + secrets.token_hex(16)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+        staged = temporary
+        with os.fdopen(fd, "wb", buffering=0) as replacement:
+            if replacement.write(contents) != len(contents):
+                raise OSError("short step summary write")
+        os.replace(staged, name, src_dir_fd=parent, dst_dir_fd=parent)
+        staged = None
+    finally:
+        try:
+            if staged is not None:
+                os.unlink(staged, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            sys.exit(3)
+        finally:
+            os.close(parent)
+except (OSError, ValueError):
+    sys.exit(1)
+' "$GITHUB_STEP_SUMMARY" "$1" >/dev/null 2>&1 || status=$?
+    if [[ "$status" == 3 ]]; then
+        watchdog_notice 2 'Runner filesystem milestone step-summary temporary cleanup failed\n'
+    fi
+    return "$status"
 }
 
 finish() {
@@ -692,10 +831,6 @@ finish() {
         [[ "$status" != 0 ]] || status=1
     fi
     diagnostic_watchdog=
-    if [[ -n "$monitor" ]] && ! stop_owned_job "$monitor"; then
-        watchdog_notice 2 'Runner filesystem monitor did not exit after termination\n'
-        [[ "$status" != 0 ]] || status=1
-    fi
     if [[ -e "$scratch/usage-incomplete" ]]; then
         watchdog_notice 2 'Runner filesystem sampling failed.\n'
         [[ "$status" != 0 ]] || status=1
@@ -705,7 +840,7 @@ finish() {
         ! stop_observed_app "$observed_container" "$observed_volume" "$observed_directory"; then
         watchdog_notice 2 'FFG shutdown safety failed during signal teardown\n'
     fi
-    if [[ -s "$scratch/usage" ]] && ! report=$(usage_report); then
+    if [[ "$status" == 0 || -L "$scratch/usage" || -s "$scratch/usage" ]] && ! report=$(usage_report "$status"); then
         report_failed=1
         [[ "$status" != 0 ]] || status=1
     fi
@@ -714,9 +849,10 @@ finish() {
         [[ "$status" != 0 ]] || status=1
     fi
     if [[ "$report_failed" == 1 ]]; then
-        watchdog_notice 2 'Runner filesystem high-water report generation failed\n'
+        watchdog_notice 2 'Runner filesystem milestone report generation failed\n'
     elif [[ -n "$report" ]] && ! deliver_usage_report "$report"; then
-        watchdog_notice 2 'Runner filesystem high-water report could not be written to the step summary\n'
+        watchdog_notice 2 'Runner filesystem milestone report could not be written to the step summary\n'
+        [[ "$status" != 0 ]] || status=1
     fi
     exit "$status"
 }
@@ -731,11 +867,6 @@ printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Historical: `%s
     "$candidate_sha" "$historical_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
 docker_root=$(docker info --format '{{.DockerRootDir}}')
-source "$here/fixtures/native-recovery-sampler.sh"
-sample_usage docker "$docker_root" > "$scratch/usage"
-sample_usage artifacts "$scratch" >> "$scratch/usage"
-monitor_usage "$docker_root" "$scratch" >> "$scratch/usage" &
-monitor=$!
 
 # The only build inputs are the clean pinned source checkouts, not the harness.
 declare -A images
@@ -747,9 +878,11 @@ for release in candidate historical; do
         if [[ "$site" == tta ]]; then site_dir=thetecnoagrarian; fi
         image="$tag-$site:$release"
         if docker image inspect "$image" >/dev/null 2>&1; then fail "image tag collision"; fi
+        record_usage "before $site $release image build"
         docker build --no-cache --pull --platform linux/amd64 --label "$label" \
             -f "$source/docker/Dockerfile.prod.site" --build-arg "SITE_DIR_NAME=$site_dir" \
             --build-arg SITE_PORT=4000 --tag "$image" "$source"
+        record_usage "after $site $release image build"
         read -r id os arch size < <(docker image inspect --format '{{.Id}} {{.Os}} {{.Architecture}} {{.Size}}' "$image")
         [[ "$id" =~ ^sha256:[0-9a-f]{64}$ && "$os/$arch" == linux/amd64 ]] || fail "unexpected image identity"
         images["$site-$release"]=$id
@@ -934,6 +1067,7 @@ for site in ffg tta; do
     restored="$tag-$site-restored"
     rollback="$tag-$site-rollback"
 
+    record_usage "before $site historical recovery"
     new_volume "$source"
     docker run --rm --network none --label "$label" --user 0:0 \
         --mount "$(data_mount "$source")" --entrypoint sh "$old" \
@@ -943,6 +1077,7 @@ for site in ffg tta; do
     docker exec "$app" node /recovery.mjs http-pre "$site"
     stop_app "$app" "$source"
     checkpoint "$site" "$old" "$source" pre
+    record_usage "after $site historical checkpoint"
 
     restore "$site" "$new" pre "$migrated"
     job "$new" "$migrated" '' fs-probe "$site" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -954,6 +1089,7 @@ for site in ffg tta; do
         docker exec "$app" node /recovery.mjs publish "$site"
         one_writer "$app" "$migrated" "$site" post-publication
     fi
+    record_usage "after $site publication observations"
     if checkpoint "$site" "$new" "$migrated" active; then
         fail "checkpoint proceeded with an admitted publication writer"
     else
@@ -972,11 +1108,13 @@ for site in ffg tta; do
     fi
     job "$new" "$migrated" readonly fingerprint "$site" | tee "$scratch/$site.fingerprint"
     checkpoint "$site" "$new" "$migrated" post
+    record_usage "after $site candidate checkpoint"
 
     restore "$site" "$old" pre "$rollback"
     start_app "$app" "$old" "$rollback" "$site" rollback-startup
     docker exec "$app" node /recovery.mjs http-pre "$site"
     stop_app "$app" "$rollback"
+    record_usage "after $site Case B rollback"
     printf -- '- %s Case B booted with its historical image and pre-migration checkpoint; later writes were absent.\n' \
         "$site" >> "$GITHUB_STEP_SUMMARY"
 
@@ -986,6 +1124,7 @@ for site in ffg tta; do
     docker exec "$app" node /recovery.mjs http-post "$site" | tee -a "$GITHUB_STEP_SUMMARY"
     stop_app "$app" "$restored"
     job "$new" "$restored" readonly fingerprint "$site" | cmp "$scratch/$site.fingerprint"
+    record_usage "after $site forward recovery"
 
     if [[ "$site" == ffg ]]; then
         fault_volume="$tag-ffg-faults"
@@ -994,6 +1133,7 @@ for site in ffg tta; do
         TMPDIR="$scratch" python3 "$host_check" archive-truncation "$scratch/sets/ffg/backup-set-post/uploads.tar.gz" |
             tee -a "$GITHUB_STEP_SUMMARY"
         job "$new" "$restored" readonly capacity "$site" | tee -a "$GITHUB_STEP_SUMMARY"
+        record_usage "after $site fault and capacity controls"
     fi
     for phase in pre post; do
         verify_backup "$scratch/sets/$site/backup-set-$phase" "$scratch/$site-$phase.sha256"

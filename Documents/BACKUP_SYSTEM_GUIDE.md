@@ -507,6 +507,27 @@ a read-only source volume, and restores verified `blog.db` and
 forward recovery, Case B, permissions, synchronization calls, and capacity.
 The workflow retains no database, archive, password, session, or media artifact.
 
+The recovery harness takes bounded foreground filesystem measurements before
+and after each image build and at recovery phase boundaries. Each measurement
+finishes before the next operation begins, including privileged procfs checks
+and the FFG publication and idle observation sequences. The report shows the
+largest sampled allocation and inode usage, the increases from the baseline,
+and the lowest sampled free space and inode counts.
+Transient peaks between milestones can be missed. These observations are
+diagnostic. The job deadline, filesystem capacity, and application and backup
+checks apply independently. The harness validates each Docker and scratch pair,
+then replaces the report snapshot with a same-filesystem rename. A failed write
+or rename leaves earlier samples available for an explicitly incomplete report
+and fails the rehearsal. After the rehearsal's other summary writes finish,
+the harness stages the complete resource block together with the existing
+step-summary content. It checks the write and close before replacing the
+summary at the same path that GitHub reopens after the step. The runner
+normally creates a regular step-summary file in a writable directory. A failed write
+or replacement keeps existing summary bytes intact and fails the rehearsal.
+The transactions provide atomic visibility. Crash durability is outside the
+scope of these measurements. Hosted Ubuntu collection of the replaced file
+still requires a native run.
+
 Case A still requires an independently verified immutable application image
 that can read and write the migration `0004` ledger, managed media grants and
 receipts, and FFG hero v2 authority without losing or reinterpreting accepted
