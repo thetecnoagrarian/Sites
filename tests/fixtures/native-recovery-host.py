@@ -616,6 +616,8 @@ STAGES = ("startup", *MILESTONES, "publication-complete", *IDLE_STAGES, "after-s
 STOP_STAGES = {"after-stop", "after-removal"}
 DIAGNOSTIC_ROWS = 32
 DIAGNOSTIC_BYTES = 16384
+LIFETIME_FAILURE_BYTES = 4096
+LIFETIME_CENSUS_FAILURES = {2: "incomplete-procfs", 3: "unstable-descriptor-census"}
 SCAN_TIMEOUT = 5
 FIXTURE_TIMEOUT = 180
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
@@ -782,10 +784,10 @@ def lifetime_error(reason):
 
 
 @contextmanager
-def bounded_child(command, *, stdin):
+def bounded_child(command, *, stdin, stderr=subprocess.DEVNULL):
     # Avoid Popen.__exit__, which calls wait() without a timeout. An owned
     # process group also allows pipe-holding descendants to be terminated.
-    child = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    child = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr,
                              bufsize=0, start_new_session=True)
     try:
         yield child
@@ -931,6 +933,79 @@ def observation_report(stage, scan, state, idle):
     return encoded
 
 
+def write_lifetime_failure(report, deadline):
+    # One nonblocking write. Failure diagnostics never wait for a reader or
+    # get a fresh time budget. A partial frame is unusable by the controller.
+    try:
+        payload = json.dumps(report, separators=(",", ":")).encode("ascii") + b"\n"
+        if len(payload) > LIFETIME_FAILURE_BYTES:
+            return
+        fd = sys.stderr.fileno()
+        blocking = os.get_blocking(fd)
+        os.set_blocking(fd, False)
+        try:
+            if clock() < deadline:
+                os.write(fd, payload)
+        finally:
+            os.set_blocking(fd, blocking)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+
+
+def valid_lifetime_failure_attempts(attempts, reason):
+    """Validate evidence against the categorized sweep loop in census_groups()."""
+    if (not isinstance(attempts, list) or not 1 <= len(attempts) <= 4
+            or not all(map(valid_census_attempt, attempts))):
+        return False
+    has_baseline = False
+    for index, attempt in enumerate(attempts):
+        if "incomplete" in attempt:
+            return reason == LIFETIME_CENSUS_FAILURES[2] and index == len(attempts) - 1
+        if "matched" in attempt:
+            # The sweep loop returns on a match. A later failure outside that
+            # loop is not explained by these attempts.
+            return False
+        if "interrupted" in attempt:
+            has_baseline = False
+        else:
+            # A complete sweep records a baseline without a predecessor, or a
+            # mismatch with one. Either becomes the next comparison baseline.
+            if ("mismatch" in attempt) != has_baseline:
+                return False
+            has_baseline = True
+    return reason == LIFETIME_CENSUS_FAILURES[3] and len(attempts) == 4
+
+
+def read_lifetime_failure(fd, binding, reason, deadline):
+    if clock() >= deadline:
+        return None
+    try:
+        os.set_blocking(fd, False)
+        raw = os.read(fd, LIFETIME_FAILURE_BYTES + 1)
+        if (not raw.endswith(b"\n") or len(raw) > LIFETIME_FAILURE_BYTES
+                or b"\n" in raw[:-1] or os.read(fd, 1)):
+            return None
+        report = decode_report(raw)
+        if (isinstance(report, dict) and report.keys() == {"request", "failure", "attempts"}
+                and valid_observation_request(report["request"]) and report["request"] == binding
+                and report["failure"] == reason and valid_lifetime_failure_attempts(report["attempts"], reason)
+                and clock() < deadline):
+            return report["attempts"]
+    except (DiagnosticError, OSError, ValueError, AttributeError):
+        pass
+    return None
+
+
+def close_lifetime_failure_fd(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+            return True
+        except OSError:
+            pass
+    return False
+
+
 def run_lifetime_scan(volume, request, deadline):
     timeout = "observation-timeout"
     budget = min(SCAN_TIMEOUT, remaining_time(deadline, timeout))
@@ -941,18 +1016,51 @@ def run_lifetime_scan(volume, request, deadline):
     with tempfile.TemporaryFile() as source:
         source.write(request)
         source.seek(0)
-        with bounded_child(command, stdin=source) as child:
-            line = bounded_line(child.stdout, deadline, timeout, "invalid-observation-report")
-            if line is not None and bounded_line(child.stdout, deadline, timeout, "invalid-observation-report") is not None:
-                raise DiagnosticError("invalid-observation-report")
-            status = wait_child(child, deadline, timeout)
-            if status:
-                reason = {2: "incomplete-procfs", 3: "unstable-descriptor-census", 4: "application-identity-unverified",
-                          124: timeout, 137: timeout}.get(status, "classification-failed")
-                raise DiagnosticError(reason)
-            if line is None:
-                raise DiagnosticError("invalid-observation-report")
-            return line
+        # Allocate a fresh, optional failure channel before launching the scan.
+        # If allocation fails, the scanner still runs with its usual status.
+        try:
+            reader, writer = os.pipe()
+        except OSError:
+            reader = writer = None
+        binding = None
+        attempts = None
+        try:
+            with bounded_child(command, stdin=source, stderr=writer if writer is not None else subprocess.DEVNULL) as child:
+                ready = close_lifetime_failure_fd(writer)
+                writer = None
+                line = bounded_line(child.stdout, deadline, timeout, "invalid-observation-report")
+                if line is not None and bounded_line(child.stdout, deadline, timeout, "invalid-observation-report") is not None:
+                    raise DiagnosticError("invalid-observation-report")
+                status = wait_child(child, deadline, timeout)
+                if status in LIFETIME_CENSUS_FAILURES:
+                    try:
+                        actual_request = decode_report(request)
+                    except DiagnosticError:
+                        actual_request = None
+                    if isinstance(actual_request, dict):
+                        binding = actual_request.get("request")
+                        if ready:
+                            attempts = read_lifetime_failure(reader, binding, LIFETIME_CENSUS_FAILURES[status], deadline)
+        finally:
+            close_lifetime_failure_fd(writer)
+            if not close_lifetime_failure_fd(reader):
+                attempts = None
+        if status in LIFETIME_CENSUS_FAILURES:
+            reason = LIFETIME_CENSUS_FAILURES[status]
+            if valid_observation_request(binding):
+                report = {"stage": binding["stage"], "failure": reason}
+                if attempts is None:
+                    report["diagnostics"] = "unavailable"
+                else:
+                    report["attempts"] = attempts
+                write_lifetime_failure(report, deadline)
+            raise DiagnosticError(reason)
+        if status:
+            reason = {4: "application-identity-unverified", 124: timeout, 137: timeout}.get(status, "classification-failed")
+            raise DiagnosticError(reason)
+        if line is None:
+            raise DiagnosticError("invalid-observation-report")
+        return line
 
 
 def lifetime_command(action, state_file, volume=None, argument=None):
@@ -1065,10 +1173,20 @@ def lifetime_scan(volume):
     remaining_time(deadline, "observation-timeout")
     salt = bytes.fromhex(request["salt"])
     gallery = set() if request["gallery"] == [] else set(check_gallery(request["gallery"]))
-    require_host_procfs()
     categorize = lambda relative: diagnostic_category(relative, gallery)
-    scan = scan_application(request["pid"], salt, request["application"], binding["stage"], volume,
-                            lambda: lifetime_rows(census_groups(volume, categorize, deadline=deadline), salt))
+    attempts = []
+
+    def scan_descriptors():
+        return lifetime_rows(census_groups(volume, categorize, deadline=deadline,
+                                          sweep_diagnostics=attempts, experiment=True), salt)
+
+    try:
+        require_host_procfs()
+        scan = scan_application(request["pid"], salt, request["application"], binding["stage"], volume, scan_descriptors)
+    except CensusIncomplete as error:
+        reason = LIFETIME_CENSUS_FAILURES[3 if isinstance(error, CensusUnstable) else 2]
+        write_lifetime_failure({"request": binding, "failure": reason, "attempts": attempts}, deadline)
+        raise
     encoded = json.dumps(scan | {"request": binding, "start": started, "end": clock_ns()}, separators=(",", ":"))
     write_line(sys.stdout, encoded.encode("ascii"), deadline, "observation-timeout")
 
@@ -1493,6 +1611,21 @@ def milestone_self_test(gallery):
                             "surviving-publication-descriptors")
     writer.assert_not_called()
     assert expired == [MILESTONES[0]]
+
+    reached = []
+
+    def fail_at_redirect(stage, *, gallery, deadline):
+        reached.append(stage)
+        if stage == "hero-redirect":
+            raise DiagnosticError("unstable-descriptor-census")
+
+    writer.reset_mock()
+    with patch.dict(exchange_milestones.__globals__, write_line=writer):
+        rejected_diagnostic(lambda: exchange_milestones(command([first, *events[1:]]), run, fail_at_redirect, 5),
+                            "unstable-descriptor-census")
+    assert reached == ["article-receipt", "hero-redirect"]
+    writer.assert_called_once()
+    assert json.loads(writer.call_args.args[1])["stage"] == "article-receipt"
 
 
 def descriptor_race_self_test(volume, category):
@@ -2093,6 +2226,203 @@ def transport_self_test(scratch):
         assert all(child.returncode is not None for child in children)
 
 
+def lifetime_failure_census_self_test(volume):
+    observer = os.getpid()
+    holder, newcomer = observer + 1, observer + 2
+    empty = (1, True, {}, {})
+    handle = (("hero", "display-derivative"), "file", False, 1)
+    first = ({}, {
+        observer: (1, True, {"1": (1, ("3",)), "2": (1, ("4",))}, {}),
+        holder: (1, True, {}, {("3", (1, 2), os.O_RDONLY): handle}),
+        newcomer: empty,
+    })
+    changed = ({(1, 3): ("hero", None)}, {
+        observer: (1, True, {"1": (1, ("4",))}, {}),
+        holder: (2, True, {}, {("3", (1, 3), os.O_RDONLY): handle}),
+        newcomer: (1, True, {}, {("9", (1, 4), os.O_RDONLY): handle}),
+    })
+    interrupted = CensusUnstable("/private-fixture/photo.jpg", "host-process-membership",
+                                 events={"process-appeared": 1, "process-disappeared": 2})
+    interrupted.observer = True
+    unknown = CensusUnstable("/private-fixture/another.jpg")
+    incomplete = CensusIncomplete("/private-fixture/photo.jpg", events={"task-membership": 99999})
+    binding = observation_request("a" * 32, "hero-redirect", clock() + 5)
+    request = json.dumps({"request": binding, "salt": "0" * 64, "gallery": [],
+                          "pid": holder, "application": "b" * 32}).encode("ascii")
+
+    def scan_app(_pid, _salt, application, _stage, _volume, scan):
+        return scan() | {"application": application}
+
+    namespace = lifetime_scan.__globals__
+    for sweeps, status in (
+            ([first, changed, interrupted, unknown], 3),
+            ([first, incomplete], 2),
+            ([first, first], None)):
+        sweep = Mock(side_effect=sweeps)
+        with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as errors, \
+                patch.dict(namespace, require_host_procfs=lambda: None, scan_application=scan_app,
+                           diagnostic_sweep=sweep), \
+                patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(request))), \
+                patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors), \
+                patch.object(sys, "argv", ["fixture", "lifetime-scan", str(volume)]):
+            assert main() == status
+            assert sweep.call_count == len(sweeps)
+            output.seek(0)
+            errors.seek(0)
+            if status is None:
+                assert not errors.read()
+                assert read_scan(output.read(), binding)["total"] == 1
+                continue
+            assert not output.read()
+            raw = errors.read()
+            assert b"/private-fixture" not in raw and b"photo.jpg" not in raw
+            errors.seek(0)
+            attempts = read_lifetime_failure(errors.fileno(), binding, LIFETIME_CENSUS_FAILURES[status], clock() + 1)
+            if status == 2:
+                assert attempts == [{"baseline": True}, {"incomplete": True, "phase": "within-sweep",
+                                                           "counts": {"task-membership": 9999}}]
+                continue
+            baseline, mismatch, churn, unclassified = attempts
+            assert baseline == {"baseline": True}
+            assert mismatch["phase"] == "between-sweeps"
+            assert set(mismatch["mismatch"]) >= {"descriptor-table", "relevant-holder-membership",
+                                                 "relevant-descriptors", "pid-reuse", "task-membership",
+                                                 "publication-volume", "observer-process"}
+            assert churn == {"interrupted": ["host-process-membership", "observer-process"], "phase": "within-sweep",
+                             "counts": {"host-process-membership": 1, "observer-process": 1,
+                                        "process-appeared": 1, "process-disappeared": 2}}
+            assert unclassified == {"interrupted": ["unclassified-instability"], "phase": "within-sweep",
+                                    "counts": {"unclassified-instability": 1}}
+
+
+def lifetime_failure_transport_self_test(volume):
+    binding = observation_request("a" * 32, "hero-redirect", clock() + 15)
+    request = json.dumps({"request": binding}).encode("ascii")
+    unstable = LIFETIME_CENSUS_FAILURES[3]
+    incomplete = LIFETIME_CENSUS_FAILURES[2]
+    baseline = {"baseline": True}
+    mismatch = {"mismatch": ["descriptor-table"], "phase": "between-sweeps", "counts": {"descriptor-table": 1}}
+    interrupted = {"interrupted": ["host-process-membership"], "phase": "within-sweep",
+                   "counts": {"host-process-membership": 1}}
+    matched = {"matched": True, "phase": "between-sweeps"}
+    terminal = {"incomplete": True, "phase": "within-sweep", "counts": {}}
+    exhausted = [baseline, mismatch, mismatch, mismatch]
+    valid = {"request": binding, "failure": unstable, "attempts": exhausted}
+    hard = valid | {"failure": incomplete, "attempts": [terminal]}
+
+    def wire(record):
+        return json.dumps(record).encode("ascii") + b"\n"
+
+    sequence_cases = (
+        ("unstable with hard incomplete", 3, [baseline, mismatch, mismatch, terminal], False),
+        ("unstable with match and trailing attempts", 3, [baseline, matched, mismatch, mismatch], False),
+        ("unstable with match at the limit", 3, [baseline, mismatch, mismatch, matched], False),
+        ("short unstable sequence", 3, [baseline, mismatch, mismatch], False),
+        ("four completed attempts without a match", 3, exhausted, True),
+        ("incomplete first attempt", 2, [terminal], True),
+        ("incomplete after a replacement baseline", 2, [baseline, interrupted, baseline, terminal], True),
+        ("trailing attempt after incomplete", 2, [baseline, terminal, interrupted], False),
+        ("mismatch without baseline", 3, [mismatch, mismatch, mismatch, mismatch], False),
+        ("interruption resets baseline", 3, [baseline, interrupted, baseline, mismatch], True),
+        ("mismatch after interruption without replacement baseline", 3, [baseline, interrupted, mismatch, mismatch], False),
+        ("repeated interruptions exhaust attempts", 3, [interrupted] * 4, True),
+        ("duplicate baseline without interruption", 3, [baseline, baseline, mismatch, mismatch], False),
+        ("hard failure after matching sweep", 2, [baseline, matched, terminal], False),
+        ("zero unstable attempts", 3, [], False),
+        ("hard failure outside observed sweeps", 2, [], False),
+        ("more than four attempts", 3, [interrupted] * 5, False),
+        ("unstable sequence under hard exit status", 2, exhausted, False),
+    )
+    cases = (
+        (wire(valid), 0, None, False),
+        (wire(valid), 4, None, False),
+        (b"", 3, None, False),
+        (b'{"private":"/private-fixture/photo.jpg"}\n', 3, None, False),
+        (b"x" * (LIFETIME_FAILURE_BYTES + 1), 3, None, False),
+        (wire(valid) + b"surplus", 3, None, False),
+        (wire(valid)[:-1], 3, None, False),
+        (wire(valid | {"request": binding | {"nonce": "c" * 32}}), 3, None, False),
+        (wire(valid | {"request": observation_request(binding["run"], "hero-receipt", clock() + 1)}), 3, None, False),
+        (wire(valid | {"attempts": [{"interrupted": ["/private-fixture"], "phase": "within-sweep",
+                                     "counts": {"/private-fixture": 1}}]}), 3, None, False),
+        (wire(hard), 3, None, False),
+        (wire(valid), 2, None, False),
+        (wire(valid), 3, None, "close"),
+        (wire(valid), 3, None, "allocate"),
+    )
+    launch = subprocess.Popen
+    pipe = os.pipe
+    close = os.close
+    checks = [("transport", *case) for case in cases]
+    checks.extend((label, wire(valid | {"failure": LIFETIME_CENSUS_FAILURES[status], "attempts": attempts}),
+                   status, attempts if accepted else None, False)
+                  for label, status, attempts, accepted in sequence_cases)
+    for label, raw, status, accepted, fault in checks:
+        reader = None
+        first_pipe = True
+
+        def diagnostic_pipe():
+            nonlocal first_pipe, reader
+            if not first_pipe:
+                return pipe()
+            first_pipe = False
+            if fault == "allocate":
+                raise OSError("/private-fixture/no-pipe")
+            reader, writer = pipe()
+            return reader, writer
+
+        def close_diagnostic(fd):
+            close(fd)
+            if fault == "close" and fd == reader:
+                raise OSError("/private-fixture/failed-close")
+
+        def scan_child(_, **kwargs):
+            script = ("import os, sys; status = int(sys.argv[2]); os.set_blocking(2, False); "
+                      "os.write(2, bytes.fromhex(sys.argv[1])); "
+                      "os.write(1, b'{\"success\":true}\\n') if not status else None; sys.exit(status)")
+            return launch([sys.executable, "-c", script, raw.hex(), str(status)], **kwargs)
+
+        with tempfile.TemporaryFile() as log, patch.object(subprocess, "Popen", side_effect=scan_child), \
+                patch.object(sys, "stderr", log), patch.object(os, "pipe", diagnostic_pipe), \
+                patch.object(os, "close", close_diagnostic):
+            if not status:
+                assert run_lifetime_scan(volume, request, clock() + 1) == b'{"success":true}'
+                assert log.tell() == 0
+                continue
+            if status == 4:
+                rejected_diagnostic(lambda: run_lifetime_scan(volume, request, clock() + 1),
+                                    "application-identity-unverified")
+                assert log.tell() == 0
+                continue
+            reason = LIFETIME_CENSUS_FAILURES[status]
+            rejected_diagnostic(lambda: run_lifetime_scan(volume, request, clock() + 1), reason)
+            log.seek(0)
+            report = {"stage": "hero-redirect", "failure": reason}
+            assert json.load(log) == report | ({"diagnostics": "unavailable"} if accepted is None
+                                              else {"attempts": accepted}), label
+
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb", buffering=0) as source, os.fdopen(write_fd, "wb", buffering=0) as sink:
+        os.set_blocking(write_fd, False)
+        try:
+            while True:
+                os.write(write_fd, b"x" * 512)
+        except BlockingIOError:
+            pass
+        with patch.object(sys, "stderr", source):
+            write_lifetime_failure(valid, clock() + 1)
+        os.set_blocking(write_fd, True)
+        with patch.object(sys, "stderr", sink):
+            write_lifetime_failure(valid, clock() + 1)
+            assert os.get_blocking(write_fd)
+            sink.close()
+            write_lifetime_failure(valid, clock() + 1)
+        assert set(source.read()) == {ord("x")}
+    with tempfile.TemporaryFile() as log, patch.object(sys, "stderr", log):
+        write_lifetime_failure(valid, clock() - 1)
+        assert log.tell() == 0
+
+
 def lifetime_self_test():
     salt = bytes(32)
     gallery = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(65)]
@@ -2203,6 +2533,8 @@ def lifetime_self_test():
         census_experiment_reporting_self_test(volume, category)
         report_freshness_self_test(volume)
         transport_self_test(volume)
+        lifetime_failure_census_self_test(volume)
+        lifetime_failure_transport_self_test(volume)
 
     census_policy_self_test()
     print("Portable lifetime controls passed: milestone binding and deadlines, descriptor races and identity, "

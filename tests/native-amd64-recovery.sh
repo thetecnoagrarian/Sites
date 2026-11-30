@@ -526,6 +526,20 @@ lifetime_shell_self_test() (
     [[ "$status" == 124 && "$result" == *'passed: after-removal'* &&
        "$result" == *'writer-status=0 diagnostic-status=124'* ]] || fail "idle failure replaced the primary timeout"
 
+    one_writer() { exit 47; }
+    lifetime() {
+        if [[ "$2" == publish:app ]]; then
+            printf 'FFG lifetime observation failed: hero-redirect: unstable-descriptor-census\n' >&2
+            return 1
+        fi
+    }
+    mock_removed=no status=0
+    result=$(publish_observed_ffg app volume 2>&1) || status=$?
+    [[ "$status" == 1 && "$result" == *'hero-redirect: unstable-descriptor-census'* &&
+       "$result" == *'passed: after-stop'* && "$result" == *'passed: after-removal'* &&
+       "$result" == *'writer-status=not-run diagnostic-status=1'* ]] ||
+        fail "hero observation failure bypassed shutdown or advanced to the writer gate"
+
     # Exercise the real shell warning on a full pipe. Only the diagnostic
     # command is stubbed. The warning must return without a reader draining it.
     python3 -c '
