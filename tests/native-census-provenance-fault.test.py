@@ -327,6 +327,12 @@ def pidfd_delivery(interrupted):
     finally:
         if pidfd is not None:
             os.close(pidfd)
+    try:
+        signal.pidfd_send_signal(pidfd, 0)
+    except OSError as closed_signal:
+        check(closed_signal.errno == errno.EBADF)
+    else:
+        raise AssertionError
     with unittest.TestCase().assertRaises(OSError) as closed:
         os.fstat(pidfd)
     check(closed.exception.errno == errno.EBADF)
