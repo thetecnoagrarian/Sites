@@ -4,17 +4,18 @@ on:
   workflow_dispatch:
     inputs:
       target_revision:
-        description: "Full target commit SHA. For census, enter the exact experiment workflow revision."
+        description: "Full target commit SHA. For either census suite, enter the exact experiment workflow revision."
         required: true
         type: string
 
       suite:
-        description: "Choose native validation, recovery rehearsal, or the census-only experiment."
+        description: "Choose native validation, recovery rehearsal, or a census-only experiment."
         type: choice
         options:
           - validation
           - recovery
           - census
+          - census-provenance
         default: validation
 
 permissions:
@@ -865,6 +866,69 @@ jobs:
 
       - name: Run both census conditions
         run: bash tests/native-amd64-census.sh
+
+  census-provenance:
+    name: Verify fixture ownership before a separate host census
+    if: ${{ inputs.suite == 'census-provenance' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      TARGET_REVISION: ${{ inputs.target_revision }}
+    steps:
+      - name: Require the exact development revision and native runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             "$GITHUB_REF" == refs/heads/dev/phase2-media-infrastructure-wip &&
+             "$TARGET_REVISION" =~ ^[0-9a-f]{40}$ && "$TARGET_REVISION" == "$GITHUB_SHA" &&
+             "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux &&
+             "$RUNNER_ARCH" == X64 && "$(uname -m)" == x86_64 ]]
+
+      - name: Checkout the exact provenance experiment
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_revision }}
+          persist-credentials: false
+
+      - name: Verify fixture ownership and reap preflight workers
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$TARGET_REVISION" ]]
+          exec /usr/bin/python3 -I -B tests/fixtures/native-census-provenance.py 2>/dev/null
+
+      - name: Run the unchanged strict census after verified cleanup
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          scratch=$(mktemp -d "$RUNNER_TEMP/sites-provenance.XXXXXXXX" 2>/dev/null)
+          finish() {
+            local status=$?
+            trap - EXIT
+            if /usr/bin/sudo -n /usr/bin/timeout -k 1s 10s rm -rf -- "$scratch" 2>/dev/null &&
+                [[ ! -e "$scratch" && ! -L "$scratch" ]]; then
+              printf 'census-cleanup=verified\n'
+            else
+              printf 'census-cleanup=unverified\n'
+              status=1
+            fi
+            exit "$status"
+          }
+          trap finish EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          status=0
+          /usr/bin/sudo -n /usr/bin/timeout -k 3s 60s env TMPDIR="$scratch" /usr/bin/python3 -B \
+            tests/fixtures/native-recovery-host.py census-self-test --experiment-report \
+            2>/dev/null > "$scratch/report.json" || status=$?
+          if ! /usr/bin/python3 -B tests/fixtures/native-recovery-host.py census-experiment-result \
+              "$scratch/report.json" "$status" quiet 2>/dev/null; then
+            printf 'census-result=unavailable-or-setup-failed\n'
+            exit 1
+          fi
+          exit "$status"
 
   rehearse-recovery:
     name: Rehearse isolated recovery on native Linux AMD64

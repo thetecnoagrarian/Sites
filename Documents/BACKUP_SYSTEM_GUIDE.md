@@ -551,6 +551,41 @@ observation. Setup, reporting, unexpected fixture, and cleanup failures fail
 the job. A single pair cannot establish the cause of the historical run or
 substitute for a full recovery rehearsal.
 
+The separate manual `census-provenance` suite is restricted to
+`dev/phase2-media-infrastructure-wip` on a GitHub-hosted Ubuntu AMD64 runner.
+Use its exact reviewed workflow and checkout commit as `target_revision`.
+Before the census, the preflight verifies the launched fixture child, a
+descendant, and the observed `sudo`, GNU `timeout`, and scanner ancestry.
+The checks bind live process start times to the actual launch and compare
+parent links, PID namespaces, and executable device/inode identities twice.
+A separate `sudo` process or monitor may be absent from the observed chain.
+The controller enables and verifies Linux child-subreaper mode before it
+launches any probe. Orphaned fork descendants are adopted even if they start
+a new session or close all probe pipes. Cleanup is verified only when the
+original child is reaped and the kernel reports no remaining children. All
+cleanup waits share a finite deadline. A termination signal can target only
+the launched child through its pidfd. A surviving adopted worker, unsupported
+containment, conflicting identity, or interruption blocks the separate census.
+After cleanup, SIGINT and SIGTERM terminate the controller through report
+publication and exit. The census step uses the process exit status, so a
+partial or fully written report cannot override cancellation.
+The final report has a two-second delivery deadline, including when its
+output pipe stops draining.
+
+The boundary covers processes created in the probes' fork tree. Ownership of
+work delegated to an independent daemon is unavailable. The suite starts no
+Docker workers. Docker ownership requires an explicitly
+identified synthetic container and verified daemon-to-host PID binding, so
+the report marks it unavailable. The preflight does not read cgroups or
+assume that shared descriptor tables imply common ownership. Verified fixture
+identities describe the preflight window. The later strict census reports
+aggregate changes, so ownership of a changed table remains unavailable.
+The output contains fixed categories only. The job needs noninteractive
+`sudo`, GNU `timeout`, Python 3 with pidfd support, Linux child-subreaper
+support, and the existing host procfs privileges. Native hosted-runner
+verification is required. It uses disposable scratch with no images,
+application data, or deployment credentials.
+
 ### November 6, 2026 disposable restore evidence
 
 Run `restore-20261106-41ec8a8` restored both sites sequentially into fresh
