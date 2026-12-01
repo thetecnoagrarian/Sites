@@ -586,6 +586,37 @@ support, and the existing host procfs privileges. Native hosted-runner
 verification is required. It uses disposable scratch with no images,
 application data, or deployment credentials.
 
+The manual `census-provenance-fault` suite uses the same development-branch,
+exact-revision, and Ubuntu AMD64 guards. It runs only synthetic workers under
+the runner user. It requires Linux child-subreaper and pidfd support, access to
+the test processes' procfs identities, and permission to signal the runner's
+own test children via pidfd. No elevated privileges or cgroup delegation are
+needed.
+
+A supervisor exits nonzero while its detached descendant remains alive with
+the diagnostic pipes closed. The test verifies adoption before releasing the
+descendant and verifies that the finalizer reaps that same child. A separate
+negative case runs the real cleanup once in a short-lived subreaper. The
+descendant's lifeline remains open until cleanup times out and kernel identity
+and non-consuming wait status confirm the same adopted child is still alive.
+The timeout controller exits unsuccessfully. The foreground subreaper verifies
+the ownership transfer, releases the lifeline, and reaps the descendant within
+its own containment deadline. The cleanup result stays timed out and unverified.
+An independent portable control withholds the no-child observation after receipt
+of the worker's exit status. An owned-child signal case
+checks successful pidfd delivery, signal exit, reaping, closed-handle
+verification, and rejection of a signal through the handle after the child
+exits. The outer controller latches SIGINT and SIGTERM through launch and
+bounded teardown. The inner cancellation cases signal their own controller.
+If a signaling precondition fails, the inner controller closes the worker's
+lifeline and attempts bounded reaping without signaling. Cancellation
+returns a failed status after cleanup. Each fixture finalizer owns one reaper
+call and one cleanup deadline. EOF releases cooperative children if the
+controller dies abruptly, but cannot establish reaping. The job prints fixed
+outcomes and succeeds only after every required case passes and the kernel
+reports no remaining owned workers. It runs no strict census, recovery, or
+deployment operations.
+
 ### November 6, 2026 disposable restore evidence
 
 Run `restore-20261106-41ec8a8` restored both sites sequentially into fresh

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target_revision:
-        description: "Full target commit SHA. For either census suite, enter the exact experiment workflow revision."
+        description: "Full target commit SHA. For census suites, enter the exact experiment workflow revision."
         required: true
         type: string
 
@@ -16,6 +16,7 @@ on:
           - recovery
           - census
           - census-provenance
+          - census-provenance-fault
         default: validation
 
 permissions:
@@ -978,3 +979,35 @@ jobs:
         if: ${{ always() && hashFiles('harness/tests/native-amd64-recovery.sh') != '' }}
         working-directory: harness
         run: bash tests/native-amd64-recovery.sh --cleanup
+
+  census-provenance-fault:
+    name: Test orphan adoption and owned-child failure cleanup
+    if: ${{ inputs.suite == 'census-provenance-fault' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      TARGET_REVISION: ${{ inputs.target_revision }}
+    steps:
+      - name: Require the exact development revision and native runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_ACTIONS" == true && "$GITHUB_EVENT_NAME" == workflow_dispatch &&
+             "$GITHUB_REF" == refs/heads/dev/phase2-media-infrastructure-wip &&
+             "$TARGET_REVISION" =~ ^[0-9a-f]{40}$ && "$TARGET_REVISION" == "$GITHUB_SHA" &&
+             "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux &&
+             "$RUNNER_ARCH" == X64 && "$(uname -m)" == x86_64 ]] || exit 1
+
+      - name: Checkout the exact fault experiment
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target_revision }}
+          persist-credentials: false
+
+      - name: Verify native owned-child failure paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          checkout_revision=$(git rev-parse HEAD) || exit 1
+          [[ "$checkout_revision" == "$TARGET_REVISION" ]] || exit 1
+          exec /usr/bin/python3 -I -B tests/native-census-provenance-fault.test.py --native 2>/dev/null
