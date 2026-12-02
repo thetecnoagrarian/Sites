@@ -10,12 +10,15 @@ host_check="$here/fixtures/native-recovery-host.py"
 fail() { printf 'Recovery rehearsal: %s\n' "$*" >&2; exit 1; }
 
 check_writer() {
+    local status
     if [[ "${attribution_replay:-no}" != yes ]]; then
         one_writer "$@"
     elif (one_writer "$@") >/dev/null 2>&1; then
         watchdog_notice 1 'Writer census passed: site=ffg stage=%s\n' "$4"
     else
-        fail "writer census failed: site=ffg stage=$4"
+        status=$?
+        watchdog_notice 2 'Writer census failed: site=ffg stage=%s\n' "$4"
+        return "$status"
     fi
 }
 
@@ -465,6 +468,8 @@ publish_observed_ffg() {
 
 lifetime_shell_self_test() (
     local mock_mount= mock_holders='[]' mock_removed=no mock_id result status=0 real_watchdog
+    local mock_writer_status mode=ordinary
+    if [[ "${attribution_replay:-no}" == yes ]]; then mode=attribution; fi
     real_watchdog=$(declare -f watchdog_notice lifetime)
     printf -v mock_id '%064d' 1
     timeout() { if [[ "$1" == --foreground ]]; then shift; fi; shift 3; "$@"; }
@@ -507,36 +512,84 @@ lifetime_shell_self_test() (
     [[ "$status" == 1 && "$result" == *'after-stop surviving-publication-descriptors'* &&
        "$result" == *'after-removal surviving-publication-descriptors'* ]] || fail "shutdown control accepted a surviving descriptor"
 
+    mock_holders='[]'
+    one_writer() {
+        printf 'synthetic writer stdout\n'
+        printf 'synthetic writer stderr\n' >&2
+        exit "$mock_writer_status"
+    }
+    for mock_writer_status in 0 47 124 137; do
+        status=0
+        result=$(
+            exec 2>&1
+            publish_observed_ffg app volume
+            stop_observed_app app volume /synthetic-volume
+        ) || status=$?
+        [[ "$status" == "$mock_writer_status" && "$result" == *'passed: after-stop'* &&
+           "$result" == *'application removal verified'* && "$result" == *'passed: after-removal'* ]] ||
+            fail "$mode control lost writer status $mock_writer_status or skipped shutdown"
+        if [[ "$mock_writer_status" != 0 ]]; then
+            [[ "$result" == *"writer-status=$mock_writer_status diagnostic-status=0"* ]] ||
+                fail "$mode control omitted the primary writer failure"
+        fi
+        if [[ "$mode" == attribution ]]; then
+            [[ "$result" != *'synthetic writer stdout'* && "$result" != *'synthetic writer stderr'* ]] ||
+                fail "attribution control exposed writer output"
+        else
+            [[ "$result" == *'synthetic writer stdout'* && "$result" == *'synthetic writer stderr'* ]] ||
+                fail "ordinary control lost writer output"
+        fi
+    done
+
+    mock_holders='[[321, 0]]'
     one_writer() { exit 47; }
     status=0
     result=$(publish_observed_ffg app volume 2>&1) || status=$?
-    [[ "$status" == 47 && "$result" == *'shutdown safety failed during diagnostic teardown'* &&
+    [[ "$status" == 47 && "$result" == *'after-stop surviving-publication-descriptors'* &&
+       "$result" == *'after-removal surviving-publication-descriptors'* &&
+       "$result" == *'shutdown safety failed during diagnostic teardown'* &&
        "$result" == *'stopped before checkpoint: writer-status=47 diagnostic-status=0'* ]] ||
         fail "diagnostic teardown masked the writer failure"
 
     mock_holders='[]' status=0
     lifetime() {
-        if [[ "$2" == sample:publication-complete ]]; then
-            printf 'synthetic diagnostic formatting failure\n' >&2
+        if [[ "$2" == sample:after-stop ]]; then
+            printf 'FFG lifetime observation failed: after-stop: invalid-observation-report\n' >&2
             return 9
         fi
     }
     result=$(publish_observed_ffg app volume 2>&1) || status=$?
-    [[ "$status" == 47 && "$result" == *'synthetic diagnostic formatting failure'* &&
-       "$result" == *'passed: after-removal'* && "$result" == *'writer-status=47 diagnostic-status=9'* ]] ||
-        fail "formatter failure was hidden or changed the writer failure"
+    [[ "$status" == 47 && "$result" == *'after-stop: invalid-observation-report'* &&
+       "$result" == *'application removal verified'* && "$result" == *'passed: after-removal'* &&
+       "$result" == *'shutdown safety failed during diagnostic teardown'* &&
+       "$result" == *'writer-status=47 diagnostic-status=0'* ]] ||
+        fail "$mode teardown formatter failure was hidden or changed the writer failure"
 
-    one_writer() { return 0; }
-    lifetime() {
-        case "$2" in
-            sample:publication-complete) return 124 ;;
-            idle) return 9 ;;
-        esac
-    }
-    status=0
-    result=$(publish_observed_ffg app volume 2>&1) || status=$?
-    [[ "$status" == 124 && "$result" == *'passed: after-removal'* &&
-       "$result" == *'writer-status=0 diagnostic-status=124'* ]] || fail "idle failure replaced the primary timeout"
+    if [[ "$mode" == ordinary ]]; then
+        status=0
+        lifetime() {
+            if [[ "$2" == sample:publication-complete ]]; then
+                printf 'synthetic diagnostic formatting failure\n' >&2
+                return 9
+            fi
+        }
+        result=$(publish_observed_ffg app volume 2>&1) || status=$?
+        [[ "$status" == 47 && "$result" == *'synthetic diagnostic formatting failure'* &&
+           "$result" == *'passed: after-removal'* && "$result" == *'writer-status=47 diagnostic-status=9'* ]] ||
+            fail "formatter failure was hidden or changed the writer failure"
+
+        one_writer() { return 0; }
+        lifetime() {
+            case "$2" in
+                sample:publication-complete) return 124 ;;
+                idle) return 9 ;;
+            esac
+        }
+        status=0
+        result=$(publish_observed_ffg app volume 2>&1) || status=$?
+        [[ "$status" == 124 && "$result" == *'passed: after-removal'* &&
+           "$result" == *'writer-status=0 diagnostic-status=124'* ]] || fail "idle failure replaced the primary timeout"
+    fi
 
     one_writer() { exit 47; }
     lifetime() {
@@ -552,7 +605,6 @@ lifetime_shell_self_test() (
        "$result" == *'writer-status=not-run diagnostic-status=1'* ]] ||
         fail "hero observation failure bypassed shutdown or advanced to the writer gate"
 
-    attribution_replay=yes
     lifetime() {
         case "$2" in
             publish:app)
@@ -569,7 +621,7 @@ lifetime_shell_self_test() (
        "$result" == *'hero-redirect: unstable-descriptor-census'*'passed: after-stop'*'application removal verified'* &&
        "$result" == *'after-removal: incomplete-procfs'*'shutdown safety failed during diagnostic teardown'* &&
        "$result" == *'writer-status=not-run diagnostic-status=19'* ]] ||
-        fail "attribution replay changed the first failure or lost the secondary teardown failure"
+        fail "$mode control changed the first failure or lost the secondary teardown failure"
 
     # Exercise the real shell warning on a full pipe. Only the diagnostic
     # command is stubbed. The warning must return without a reader draining it.
@@ -601,7 +653,7 @@ finally:
     os.close(write_fd)
 ' "$real_watchdog"
 
-    printf 'Lifetime shell controls passed: closed shutdown, surviving mount and descriptor, preserved primary and secondary failures, full watchdog stderr\n'
+    printf 'Lifetime shell controls passed (%s): writer statuses 0/47/124/137, output handling, closed shutdown, surviving mount and descriptor, preserved primary and secondary failures, full watchdog stderr\n' "$mode"
 )
 
 if [[ "${1:-}" == --database-self-test ]]; then
@@ -614,6 +666,8 @@ if [[ "${1:-}" == --writer-self-test ]]; then
 fi
 
 if [[ "${1:-}" == --lifetime-self-test ]]; then
+    attribution_replay=no
+    if [[ "${RECOVERY_SUITE:-}" == ffg-census-attribution ]]; then attribution_replay=yes; fi
     lifetime_shell_self_test
     exit
 fi
