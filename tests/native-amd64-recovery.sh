@@ -9,6 +9,16 @@ host_check="$here/fixtures/native-recovery-host.py"
 
 fail() { printf 'Recovery rehearsal: %s\n' "$*" >&2; exit 1; }
 
+check_writer() {
+    if [[ "${attribution_replay:-no}" != yes ]]; then
+        one_writer "$@"
+    elif (one_writer "$@") >/dev/null 2>&1; then
+        watchdog_notice 1 'Writer census passed: site=ffg stage=%s\n' "$4"
+    else
+        fail "writer census failed: site=ffg stage=$4"
+    fi
+}
+
 verify_database() (
     local capture
     capture=$(mktemp -d "${TMPDIR:-/tmp}/recovery-sqlite-output.XXXXXX") || return 1
@@ -436,9 +446,11 @@ publish_observed_ffg() {
     if [[ "$diagnostic_status" == 0 ]]; then
         # Run the canonical check before idle observations can change the result.
         writer_status=0
-        (one_writer "$container" "$volume" ffg post-publication) || writer_status=$?
-        lifetime "$lifetime_volume" sample:publication-complete || diagnostic_status=$?
-        lifetime "$lifetime_volume" idle || idle_status=$?
+        (check_writer "$container" "$volume" ffg post-publication) || writer_status=$?
+        if [[ "${attribution_replay:-no}" != yes ]]; then
+            lifetime "$lifetime_volume" sample:publication-complete || diagnostic_status=$?
+            lifetime "$lifetime_volume" idle || idle_status=$?
+        fi
         [[ "$diagnostic_status" != 0 ]] || diagnostic_status=$idle_status
     fi
     if [[ "$writer_status" != 0 || "$diagnostic_status" != 0 ]]; then
@@ -540,6 +552,25 @@ lifetime_shell_self_test() (
        "$result" == *'writer-status=not-run diagnostic-status=1'* ]] ||
         fail "hero observation failure bypassed shutdown or advanced to the writer gate"
 
+    attribution_replay=yes
+    lifetime() {
+        case "$2" in
+            publish:app)
+                printf 'FFG lifetime observation failed: hero-redirect: unstable-descriptor-census\n' >&2
+                return 19 ;;
+            sample:after-removal)
+                printf 'FFG lifetime observation failed: after-removal: incomplete-procfs\n' >&2
+                return 23 ;;
+        esac
+    }
+    mock_removed=no status=0
+    result=$(publish_observed_ffg app volume 2>&1) || status=$?
+    [[ "$status" == 19 &&
+       "$result" == *'hero-redirect: unstable-descriptor-census'*'passed: after-stop'*'application removal verified'* &&
+       "$result" == *'after-removal: incomplete-procfs'*'shutdown safety failed during diagnostic teardown'* &&
+       "$result" == *'writer-status=not-run diagnostic-status=19'* ]] ||
+        fail "attribution replay changed the first failure or lost the secondary teardown failure"
+
     # Exercise the real shell warning on a full pipe. Only the diagnostic
     # command is stubbed. The warning must return without a reader draining it.
     python3 -c '
@@ -570,7 +601,7 @@ finally:
     os.close(write_fd)
 ' "$real_watchdog"
 
-    printf 'Lifetime shell controls passed: closed shutdown, surviving mount and descriptor, preserved writer failure, full watchdog stderr\n'
+    printf 'Lifetime shell controls passed: closed shutdown, surviving mount and descriptor, preserved primary and secondary failures, full watchdog stderr\n'
 )
 
 if [[ "${1:-}" == --database-self-test ]]; then
@@ -659,6 +690,16 @@ historical=$(cd -- "$2" && pwd -P)
 [[ "$candidate" != "$historical" ]] || fail "candidate and historical must use separate build contexts"
 [[ "$(git -C "$candidate" rev-parse --verify 'HEAD^{commit}')" == "$candidate_sha" ]] || fail "candidate SHA mismatch"
 [[ "$(git -C "$historical" rev-parse --verify 'HEAD^{commit}')" == "$historical_sha" ]] || fail "historical SHA mismatch"
+attribution_replay=no
+sites=(ffg tta)
+unset RECOVERY_ATTRIBUTION_SHELL
+if [[ "${RECOVERY_SUITE:-}" == ffg-census-attribution ]]; then
+    [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
+       "$candidate_sha" == "$GITHUB_SHA" ]] || fail "attribution requires the exact development revision"
+    attribution_replay=yes
+    sites=(ffg)
+    export RECOVERY_ATTRIBUTION_SHELL=$BASHPID
+fi
 for source in "$candidate" "$historical"; do
     [[ "$(git -C "$source" rev-parse --show-toplevel)" == "$source" ]] || fail "build context must be a checkout root"
     source_status=$(git -C "$source" status --porcelain --untracked-files=all) || fail "cannot inspect build context"
@@ -887,7 +928,7 @@ declare -A images
 for release in candidate historical; do
     source=$candidate
     if [[ "$release" == historical ]]; then source=$historical; fi
-    for site in ffg tta; do
+    for site in "${sites[@]}"; do
         site_dir=fruitionforestgarden
         if [[ "$site" == tta ]]; then site_dir=thetecnoagrarian; fi
         image="$tag-$site:$release"
@@ -987,7 +1028,7 @@ start_app() {
         sleep 1
     done
     [[ "$ready" == true ]] || fail "$site failed to become healthy"
-    one_writer "$container" "$volume" "$site" "$stage"
+    check_writer "$container" "$volume" "$site" "$stage"
 }
 stop_app() {
     docker stop -t 10 "$1" >/dev/null
@@ -1072,7 +1113,7 @@ restore() {
     measure "$volume" "$site $phase restored"
 }
 
-for site in ffg tta; do
+for site in "${sites[@]}"; do
     old=${images["$site-historical"]}
     new=${images["$site-candidate"]}
     app="$tag-$site-app"
@@ -1092,13 +1133,20 @@ for site in ffg tta; do
     stop_app "$app" "$source"
     checkpoint "$site" "$old" "$source" pre
     record_usage "after $site historical checkpoint"
-
     restore "$site" "$new" pre "$migrated"
     job "$new" "$migrated" '' fs-probe "$site" | tee -a "$GITHUB_STEP_SUMMARY"
     job "$new" "$migrated" '' migrate "$site" | tee -a "$GITHUB_STEP_SUMMARY"
     start_app "$app" "$new" "$migrated" "$site" pre-publication-startup
     if [[ "$site" == ffg ]]; then
         publish_observed_ffg "$app" "$migrated"
+        if [[ "$attribution_replay" == yes ]]; then
+            lifetime_volume=$(volume_path "$migrated" bounded 2>/dev/null) ||
+                fail "unable to resolve diagnostic volume"
+            stop_observed_app "$app" "$migrated" "$lifetime_volume" || fail "FFG attribution shutdown failed"
+            record_usage "after FFG attribution shutdown"
+            printf 'FFG census attribution finished before the candidate checkpoint.\n'
+            exit 0
+        fi
     else
         docker exec "$app" node /recovery.mjs publish "$site"
         one_writer "$app" "$migrated" "$site" post-publication

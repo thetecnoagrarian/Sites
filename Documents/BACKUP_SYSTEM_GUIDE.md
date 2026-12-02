@@ -617,6 +617,25 @@ outcomes and succeeds only after every required case passes and the kernel
 reports no remaining owned workers. It runs no strict census, recovery, or
 deployment operations.
 
+The manual `ffg-census-attribution` suite requires the exact development
+workflow revision and a disposable Ubuntu AMD64 runner. It uses the ordinary
+FFG historical checkpoint and restore with synthetic data and pinned source
+revisions for both images. It restores to a fresh volume, migrates it, and runs
+the existing publication fixture and shutdown checks before the candidate
+checkpoint.
+
+The replay reports descriptor-slot changes at hero redirect and after
+container removal. It uses census identities and bounded ancestry or
+cgroup evidence collected on either side of the sweep. Matching evidence
+can identify FFG, Docker, runner or host infrastructure, and the scanner
+or its supervisor. Unverified and conflicting evidence stays unknown. A
+shared descriptor table may account for several task-level differences.
+Per-role totals record owner groups and task changes in that order, including
+changes omitted from the five displayed owner rows. Opaque owner IDs
+correlate observations within one replay. Ownership alone cannot establish
+what triggered a change. The strict census, canonical
+writer gate, zero-handle checks, and scoped cleanup still control the result.
+
 ### November 6, 2026 disposable restore evidence
 
 Run `restore-20261106-41ec8a8` restored both sites sequentially into fresh

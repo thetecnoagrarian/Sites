@@ -131,6 +131,7 @@ class CensusUnstable(CensusIncomplete):
     def __init__(self, message, category=None, *, events=None):
         super().__init__(message, events=events)
         self.category = category
+        self.owner = None
 
 
 class TaskState(NamedTuple):
@@ -213,11 +214,13 @@ def live_leader(process, state):
     return True
 
 
-def list_live(directory, task, before):
+def list_live(directory, task, before, *, task_missing=None):
     try:
         return list(directory.iterdir())
     except OSError as error:
         if isinstance(error, GONE) and same_task(task, before) is None:
+            if task_missing is not None:
+                task_missing[0] = True
             return []
         raise CensusIncomplete(f"Cannot enumerate descriptors or tasks at {directory}") from error
 
@@ -318,9 +321,9 @@ def diagnostic_slot_exists(fd):
     return True
 
 
-def descriptor_slots(task, before):
+def descriptor_slots(task, before, task_missing=None):
     slots = []
-    for fd in list_live(task / "fd", task, before):
+    for fd in list_live(task / "fd", task, before, task_missing=task_missing):
         if not fd.name.isdecimal():
             raise CensusIncomplete("Invalid descriptor number")
         if diagnostic_slot_exists(fd):
@@ -328,13 +331,16 @@ def descriptor_slots(task, before):
         else:
             # Listing our own FD directory can expose the short-lived FD used
             # by the iterator. Only retain entries still visible afterwards.
-            same_task(task, before)
+            if same_task(task, before) is None and task_missing is not None:
+                task_missing[0] = True
     return sorted(slots, key=lambda fd: int(fd.name))
 
 
-def task_descriptors(task, before, identities, volume, volume_id, categorize=None, leader_started=None, table=None):
+def task_descriptors(task, before, identities, volume, volume_id, categorize=None, leader_started=None, table=None,
+                     *, capture_owner=False):
     found = {}
-    slots = descriptor_slots(task, before) if categorize else list_live(task / "fd", task, before)
+    task_missing = [False] if capture_owner else None
+    slots = descriptor_slots(task, before, task_missing) if categorize else list_live(task / "fd", task, before)
     for fd in slots:
         try:
             info = fd.stat()
@@ -356,10 +362,15 @@ def task_descriptors(task, before, identities, volume, volume_id, categorize=Non
         except GONE as error:
             current = same_task(task, before)
             if current is None or (categorize and current.state in EXIT_STATES):
+                if task_missing is not None:
+                    task_missing[0] = True
                 break
             if categorize:
                 if not diagnostic_slot_exists(fd):
-                    if same_task(task, before) is not None and diagnostic_slot_exists(fd):
+                    current = same_task(task, before)
+                    if current is None and task_missing is not None:
+                        task_missing[0] = True
+                    if current is not None and diagnostic_slot_exists(fd):
                         raise CensusIncomplete("Descriptor number reappeared during inspection") from error
                     continue
             else:
@@ -374,14 +385,24 @@ def task_descriptors(task, before, identities, volume, volume_id, categorize=Non
         after = same_task(task, before)
         if after is None or after.state in EXIT_STATES:
             raise CensusUnstable("Descriptor table membership changed", "task-membership")
-        if descriptor_slots(task, after) != slots:
-            raise CensusUnstable("Descriptor table membership changed", "descriptor-table")
+        if descriptor_slots(task, after, task_missing) != slots:
+            error = CensusUnstable("Descriptor table membership changed", "descriptor-table")
+            if capture_owner and not task_missing[0] and leader_started is not None and task.parent.parent.name.isdecimal():
+                # The sweep is already rejected. This optional final identity
+                # probe can establish ownership but cannot change its outcome.
+                try:
+                    final = same_task(task, after)
+                except (CensusIncomplete, OSError):
+                    final = None
+                if final is not None and final.state not in EXIT_STATES:
+                    error.owner = (int(task.parent.parent.name), leader_started)
+            raise error
         if table is not None:
             table[task.name] = (before.started, tuple(fd.name for fd in slots))
     return found
 
 
-def group_descriptors(process, identities, volume, volume_id, categorize=None, tables=None):
+def group_descriptors(process, identities, volume, volume_id, categorize=None, tables=None, *, capture_owner=False):
     for _ in range(3):
         before = task_state(process)
         if not live_leader(process, before):
@@ -394,7 +415,7 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
             state = task_state(task)
             if state is not None and state.state not in EXIT_STATES:
                 entries = task_descriptors(task, state, identities, volume, volume_id,
-                                           categorize, before.started, current_tables)
+                                           categorize, before.started, current_tables, capture_owner=capture_owner)
                 if categorize and scanned and found != entries:
                     # Procfs alone does not establish whether these tasks
                     # share a table. Do not union conflicting observations.
@@ -439,7 +460,7 @@ def group_descriptors(process, identities, volume, volume_id, categorize=None, t
                            events={"task-membership": 1})
 
 
-def diagnostic_sweep(volume, volume_id, categorize):
+def diagnostic_sweep(volume, volume_id, categorize, *, capture_owner=False):
     def processes():
         return sorted((p for p in PROC.iterdir() if p.name.isdecimal()), key=lambda p: int(p.name))
 
@@ -454,7 +475,8 @@ def diagnostic_sweep(volume, volume_id, categorize):
         live = live_leader(process, state)
         tables = {}
         try:
-            found = group_descriptors(process, identities, volume, volume_id, categorize, tables) if live else {}
+            found = group_descriptors(process, identities, volume, volume_id, categorize, tables,
+                                      capture_owner=capture_owner) if live else {}
             final = same_task(process, state)
             if final is None or live_leader(process, final) != live:
                 event = "process-disappeared" if final is None else "process-liveness-change"
@@ -474,7 +496,7 @@ def diagnostic_sweep(volume, volume_id, categorize):
     return identities, snapshot
 
 
-def census_snapshot_changes(previous, observed, counts=None):
+def census_snapshot_changes(previous, observed, counts=None, owners=None):
     """Classify completed-sweep differences without reporting snapshot values."""
     old_volume, old_hosts = previous
     new_volume, new_hosts = observed
@@ -528,6 +550,10 @@ def census_snapshot_changes(previous, observed, counts=None):
                 note("task-membership")
             if old_slots != new_slots:
                 note("descriptor-table")
+                if owners is not None:
+                    stable = old[:2] == new[:2] and old_started == new_started and None not in (old_slots, new_slots)
+                    key = (pid, old[0]) if stable else (pid, None)
+                    owners[key] = owners.get(key, 0) + 1
     return sorted(changes)
 
 
@@ -540,17 +566,19 @@ def census_attempt_details(error):
     return {"phase": "within-sweep", "counts": counts}
 
 
-def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None, experiment=False):
+def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None, experiment=False,
+                  owner_attempts=None):
     require_host_procfs()
     volume = volume.resolve(strict=True)
     volume_id = identity(volume.stat())
     if categorize:
         previous = None
+        owner_options = {"capture_owner": True} if owner_attempts is not None else {}
         for _ in range(4):
             if deadline is not None:
                 remaining_time(deadline, "observation-timeout")
             try:
-                observed = diagnostic_sweep(volume, volume_id, categorize)
+                observed = diagnostic_sweep(volume, volume_id, categorize, **owner_options)
             except CensusUnstable as error:
                 if deadline is not None:
                     remaining_time(deadline, "observation-timeout")
@@ -561,6 +589,8 @@ def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=N
                     attempt = {"interrupted": categories}
                     if experiment:
                         attempt.update(census_attempt_details(error))
+                    if owner_attempts is not None and error.category == "descriptor-table":
+                        owner_attempts[len(sweep_diagnostics)] = {error.owner or (0, None): 1}
                     sweep_diagnostics.append(attempt)
                 previous = None
                 continue
@@ -584,7 +614,10 @@ def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=N
                     sweep_diagnostics.append({"baseline": True})
                 elif experiment:
                     counts = {}
-                    mismatch = census_snapshot_changes(previous, observed, counts)
+                    owners = {} if owner_attempts is not None else None
+                    mismatch = census_snapshot_changes(previous, observed, counts, owners)
+                    if owners:
+                        owner_attempts[len(sweep_diagnostics)] = owners
                     sweep_diagnostics.append({"mismatch": mismatch, "phase": "between-sweeps", "counts": counts})
                 else:
                     sweep_diagnostics.append({"mismatch": census_snapshot_changes(previous, observed)})
@@ -618,6 +651,11 @@ DIAGNOSTIC_ROWS = 32
 DIAGNOSTIC_BYTES = 16384
 LIFETIME_FAILURE_BYTES = 4096
 LIFETIME_CENSUS_FAILURES = {2: "incomplete-procfs", 3: "unstable-descriptor-census"}
+OWNER_STAGES = {"hero-redirect", "after-removal"}
+OWNER_LIMIT = 5
+OWNER_ROLES = {"ffg", "scanner-supervisor", "docker", "runner-host", "unknown"}
+DOCKER_GROUPS = ("/system.slice/docker.service", "/system.slice/containerd.service")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 SCAN_TIMEOUT = 5
 FIXTURE_TIMEOUT = 180
 FINGERPRINT = re.compile(r"[0-9a-f]{64}")
@@ -659,6 +697,113 @@ def opaque_id(salt, *parts):
 
 def valid_opaque_id(value):
     return isinstance(value, str) and OPAQUE_ID.fullmatch(value) is not None
+
+
+def owner_read(path, limit=4096):
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("owner metadata exceeded its bound")
+    return data
+
+
+def owner_process(pid):
+    fields = owner_read(PROC / str(pid) / "stat").rsplit(b") ", 1)[1].split()
+    if fields[0] in EXIT_STATES:
+        raise ValueError("owner exited")
+    return (pid, int(fields[19])), int(fields[1])
+
+
+def owner_group(process):
+    data = owner_read(process / "cgroup")
+    if data.startswith(b"0::/") and data.count(b"\n") == 1 and data.endswith(b"\n"):
+        return data[3:-1].decode("ascii")
+    raise ValueError("unrecognized cgroup evidence")
+
+
+def owner_evidence(request, salt, deadline):
+    """Read only bounded identity evidence outside the strict sweep."""
+    limit = min(deadline, clock() + 0.08)
+    evidence = {}
+    unavailable = (OSError, ValueError, IndexError)
+
+    def note(key, role, proof):
+        evidence.setdefault(key, set()).add((role, proof))
+
+    try:
+        scanner, parent = owner_process(os.getpid())
+        note(scanner, "scanner-supervisor", scanner)
+        chain = [scanner]
+        for _ in range(16):
+            if parent <= 0 or clock() >= limit:
+                break
+            ancestor, parent = owner_process(parent)
+            if ancestor[1] > chain[-1][1] or ancestor in chain:
+                break
+            chain.append(ancestor)
+        controller_pid, controller_start, shell_pid = request["attribution"]
+        controller = (controller_pid, controller_start)
+        shell = next((key for key in chain if key[0] == shell_pid), None)
+        if controller in chain and shell and 0 < chain.index(controller) < chain.index(shell):
+            boundary = chain.index(shell)
+            for index, key in enumerate(chain[1:], start=1):
+                role = "scanner-supervisor" if index < boundary else "runner-host"
+                note(key, role, tuple(chain[1:index + 1]))
+    except unavailable:
+        pass
+
+    groups = [(path, "docker", None) for path in DOCKER_GROUPS]
+    if request["request"]["stage"] == "hero-redirect":
+        try:
+            app, _ = owner_process(request["pid"])
+            path = owner_group(PROC / str(app[0]))
+            if (opaque_id(salt, *app) == request["application"]
+                    and re.fullmatch(r"/(?:system\.slice/docker-[0-9a-f]{64}\.scope|docker/[0-9a-f]{64})", path)):
+                groups.insert(0, (path, "ffg", app))
+        except unavailable:
+            pass
+    for path, role, app in groups:
+        if clock() >= limit:
+            break
+        directory = CGROUP_ROOT / path.lstrip("/")
+        try:
+            group = identity(directory.stat())
+            members = owner_read(directory / "cgroup.procs").splitlines()
+            if len(members) > 64 or len(set(members)) != len(members):
+                continue
+            verified = []
+            for member in members:
+                if clock() >= limit:
+                    break
+                try:
+                    pid = int(member)
+                    before = owner_process(pid)
+                    if owner_group(PROC / str(pid)) == path and owner_process(pid) == before:
+                        verified.append(before[0])
+                except unavailable:
+                    continue
+            if identity(directory.stat()) == group and (app is None or app in verified):
+                for key in verified:
+                    note(key, role, (group, app))
+        except unavailable:
+            continue
+    return evidence
+
+
+def owner_report(attempts, owner_attempts, before, after, salt):
+    for index, owners in owner_attempts.items():
+        rows = []
+        role_totals = {}
+        for key, changes in owners.items():
+            stable = before.get(key)
+            role = next(iter(stable))[0] if stable and len(stable) == 1 and stable == after.get(key) else "unknown"
+            groups, task_changes = role_totals.get(role, (0, 0))
+            role_totals[role] = [groups + 1, task_changes + changes]
+            rows.append([opaque_id(salt, "owner", *key) if key[1] is not None else None, role, changes])
+        rows.sort(key=lambda row: (row[1] == "unknown", row[1], row[0] or "", row[2]))
+        displayed = rows[:OWNER_LIMIT]
+        attempts[index]["owners"] = {"rows": displayed, "omitted": sum(row[2] for row in rows[OWNER_LIMIT:]),
+                                     "role_totals": dict(sorted(role_totals.items()))}
 
 
 def lifetime_rows(groups, salt):
@@ -779,7 +924,7 @@ def lifetime_error(reason):
     try:
         write_line(sys.stderr, f"FFG lifetime observation failed: {reason}".encode("ascii"),
                    clock() + 0.25, "diagnostic-error-delivery-timeout")
-    except (DiagnosticError, OSError):
+    except (DiagnosticError, OSError, ValueError, AttributeError):
         pass
 
 
@@ -789,25 +934,35 @@ def bounded_child(command, *, stdin, stderr=subprocess.DEVNULL):
     # process group also allows pipe-holding descendants to be terminated.
     child = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=stderr,
                              bufsize=0, start_new_session=True)
+    primary_failed = False
     try:
         yield child
+    except BaseException:
+        primary_failed = True
+        raise
     finally:
         try:
-            if child.returncode is None:
-                try:
-                    os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except PermissionError:
-                    child.kill()
-        finally:
-            for stream in (child.stdin, child.stdout):
-                if stream is not None:
-                    stream.close()
             try:
+                if child.returncode is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        child.kill()
+            finally:
+                for stream in (child.stdin, child.stdout):
+                    if stream is not None:
+                        stream.close()
                 child.wait(timeout=1)
-            except subprocess.TimeoutExpired as error:
-                raise DiagnosticError("diagnostic-child-cleanup-timeout") from error
+        except Exception as error:
+            if not primary_failed and isinstance(error, DiagnosticError):
+                raise
+            reason = ("diagnostic-child-cleanup-timeout" if isinstance(error, subprocess.TimeoutExpired)
+                      else "diagnostic-child-cleanup-failed")
+            if not primary_failed:
+                raise DiagnosticError(reason) from error
+            lifetime_error(f"secondary cleanup failure: {reason}")
 
 
 def bounded_line(stream, deadline, timeout, invalid):
@@ -913,7 +1068,7 @@ def read_scan(payload, expected):
     return report
 
 
-def observation_report(stage, scan, state, idle):
+def observation_report(stage, scan, state, idle, *, redact_pid=False):
     started, ended, rows = scan["start"], scan["end"], scan["rows"]
     elapsed = round((started - state["start"]) / 1e6, 3)
     for row in rows:
@@ -922,6 +1077,8 @@ def observation_report(stage, scan, state, idle):
         app_holder = row["pid"] == state["pid"] and row["process"] == state["application"]
         row.update(first=first, last=observed, observed_again=first != observed,
                    holder="application" if app_holder else "unexpected")
+        if redact_pid:
+            del row["pid"]
     report = {"site": "ffg", "stage": stage, "elapsed_ms": elapsed,
               "scan_ms": round((ended - started) / 1e6, 3), "total": scan["total"], "omitted": scan["omitted"],
               "complete": scan["omitted"] == 0, "rows": rows}
@@ -954,17 +1111,19 @@ def write_lifetime_failure(report, deadline):
 
 def valid_lifetime_failure_attempts(attempts, reason):
     """Validate evidence against the categorized sweep loop in census_groups()."""
-    if (not isinstance(attempts, list) or not 1 <= len(attempts) <= 4
-            or not all(map(valid_census_attempt, attempts))):
+    if not isinstance(attempts, list) or not 1 <= len(attempts) <= 4:
         return False
     has_baseline = False
     for index, attempt in enumerate(attempts):
+        if not isinstance(attempt, dict):
+            return False
+        core = {key: value for key, value in attempt.items() if key != "owners"}
+        if not valid_census_attempt(core) or ("owners" in attempt and not valid_owner_report(attempt)):
+            return False
         if "incomplete" in attempt:
             return reason == LIFETIME_CENSUS_FAILURES[2] and index == len(attempts) - 1
         if "matched" in attempt:
-            # The sweep loop returns on a match. A later failure outside that
-            # loop is not explained by these attempts.
-            return False
+            return reason == "stable-descriptor-census" and has_baseline and index == len(attempts) - 1
         if "interrupted" in attempt:
             has_baseline = False
         else:
@@ -976,7 +1135,44 @@ def valid_lifetime_failure_attempts(attempts, reason):
     return reason == LIFETIME_CENSUS_FAILURES[3] and len(attempts) == 4
 
 
-def read_lifetime_failure(fd, binding, reason, deadline):
+def valid_owner_report(attempt):
+    report = attempt["owners"]
+    total = attempt.get("counts", {}).get("descriptor-table", 0)
+    if (not total or not ({"mismatch", "interrupted"} & attempt.keys())
+            or not isinstance(report, dict) or report.keys() != {"rows", "omitted", "role_totals"}
+            or not isinstance(report["rows"], list) or not 1 <= len(report["rows"]) <= OWNER_LIMIT
+            or type(report["omitted"]) is not int or not 0 <= report["omitted"] <= sys.maxsize):
+        return False
+    totals = report["role_totals"]
+    if (not isinstance(totals, dict) or not totals.keys() <= OWNER_ROLES or not totals
+            or any(not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int for n in pair)
+                   or not 1 <= pair[0] <= pair[1] <= sys.maxsize for pair in totals.values())):
+        return False
+    seen = set()
+    visible = {role: [0, 0] for role in totals}
+    for row in report["rows"]:
+        if not isinstance(row, list) or len(row) != 3:
+            return False
+        token, role, count = row
+        if (not isinstance(role, str) or role not in totals or type(count) is not int
+                or not 1 <= count <= totals[role][1] or (token is None and role != "unknown")
+                or (token is not None and (not valid_opaque_id(token) or token in seen))):
+            return False
+        seen.add(token)
+        visible[role][0] += 1
+        visible[role][1] += count
+    task_total = sum(pair[1] for pair in totals.values())
+    groups_total = sum(pair[0] for pair in totals.values())
+    return (min(task_total, 9999) == total and report["omitted"] == task_total - sum(pair[1] for pair in visible.values())
+            and len(report["rows"]) == min(OWNER_LIMIT, groups_total)
+            and visible.get("unknown", [0])[0] == max(0, len(report["rows"]) - sum(
+                pair[0] for role, pair in totals.items() if role != "unknown"))
+            and all(0 <= totals[role][0] - groups <= totals[role][1] - changes
+                    and (groups != totals[role][0] or changes == totals[role][1])
+                    for role, (groups, changes) in visible.items()))
+
+
+def read_lifetime_failure(fd, binding, reason, deadline, *, attribution=False):
     if clock() >= deadline:
         return None
     try:
@@ -989,6 +1185,7 @@ def read_lifetime_failure(fd, binding, reason, deadline):
         if (isinstance(report, dict) and report.keys() == {"request", "failure", "attempts"}
                 and valid_observation_request(report["request"]) and report["request"] == binding
                 and report["failure"] == reason and valid_lifetime_failure_attempts(report["attempts"], reason)
+                and (attribution or all("owners" not in attempt for attempt in report["attempts"]))
                 and clock() < deadline):
             return report["attempts"]
     except (DiagnosticError, OSError, ValueError, AttributeError):
@@ -1006,7 +1203,7 @@ def close_lifetime_failure_fd(fd):
     return False
 
 
-def run_lifetime_scan(volume, request, deadline):
+def run_lifetime_scan(volume, request, deadline, *, stable_report=None):
     timeout = "observation-timeout"
     budget = min(SCAN_TIMEOUT, remaining_time(deadline, timeout))
     command = ["sudo", "-n", "timeout", "--foreground", "-k", "1s", f"{budget:.9f}s", "python3",
@@ -1024,6 +1221,7 @@ def run_lifetime_scan(volume, request, deadline):
             reader = writer = None
         binding = None
         attempts = None
+        attribution = False
         try:
             with bounded_child(command, stdin=source, stderr=writer if writer is not None else subprocess.DEVNULL) as child:
                 ready = close_lifetime_failure_fd(writer)
@@ -1032,15 +1230,17 @@ def run_lifetime_scan(volume, request, deadline):
                 if line is not None and bounded_line(child.stdout, deadline, timeout, "invalid-observation-report") is not None:
                     raise DiagnosticError("invalid-observation-report")
                 status = wait_child(child, deadline, timeout)
-                if status in LIFETIME_CENSUS_FAILURES:
+                if status in LIFETIME_CENSUS_FAILURES or status == 0:
                     try:
                         actual_request = decode_report(request)
                     except DiagnosticError:
                         actual_request = None
                     if isinstance(actual_request, dict):
                         binding = actual_request.get("request")
-                        if ready:
-                            attempts = read_lifetime_failure(reader, binding, LIFETIME_CENSUS_FAILURES[status], deadline)
+                        attribution = "attribution" in actual_request
+                        if ready and (status or attribution):
+                            reason = LIFETIME_CENSUS_FAILURES.get(status, "stable-descriptor-census")
+                            attempts = read_lifetime_failure(reader, binding, reason, deadline, attribution=attribution)
         finally:
             close_lifetime_failure_fd(writer)
             if not close_lifetime_failure_fd(reader):
@@ -1060,6 +1260,9 @@ def run_lifetime_scan(volume, request, deadline):
             raise DiagnosticError(reason)
         if line is None:
             raise DiagnosticError("invalid-observation-report")
+        if stable_report is not None and attribution and valid_observation_request(binding):
+            stable_report.update(stage=binding["stage"], result="stable-descriptor-census")
+            stable_report.update({"diagnostics": "unavailable"} if attempts is None else {"attempts": attempts})
         return line
 
 
@@ -1073,6 +1276,8 @@ def lifetime_command(action, state_file, volume=None, argument=None):
                        "gallery": [], "history": {}}, stream)
         return
     state = json.loads(state_file.read_text())
+    experiment_shell = os.environ.get("RECOVERY_ATTRIBUTION_SHELL", "")
+    experiment = re.fullmatch(r"[1-9][0-9]{0,9}", experiment_shell) is not None
 
     def sample(stage, *, gallery=None, idle=None, deadline=None):
         assert stage in STAGES
@@ -1086,7 +1291,16 @@ def lifetime_command(action, state_file, volume=None, argument=None):
             expected = observation_request(state["run"], stage, scan_deadline)
             request = {key: state[key] for key in ("salt", "gallery", "pid", "application")}
             request["request"] = expected
-            raw = run_lifetime_scan(volume, json.dumps(request).encode("ascii"), scan_deadline)
+            stable_report = {}
+            scan_options = {}
+            if experiment and stage in OWNER_STAGES:
+                try:
+                    controller, _ = owner_process(os.getpid())
+                except (OSError, ValueError, IndexError):
+                    controller = (os.getpid(), 0)
+                request["attribution"] = [*controller, int(experiment_shell)]
+                scan_options["stable_report"] = stable_report
+            raw = run_lifetime_scan(volume, json.dumps(request).encode("ascii"), scan_deadline, **scan_options)
             scan = read_scan(raw, expected)
             updated = state | {"history": state["history"].copy()}
             if stage == "startup":
@@ -1095,7 +1309,7 @@ def lifetime_command(action, state_file, volume=None, argument=None):
                     raise DiagnosticError("application-identity-unverified")
             elif scan["application"] != (None if stage in STOP_STAGES else state["application"]):
                 raise DiagnosticError("application-identity-unverified")
-            report = observation_report(stage, scan, updated, idle)
+            report = observation_report(stage, scan, updated, idle, redact_pid=experiment)
             serialized = json.dumps(updated)
             write_line(sys.stdout, report.encode("ascii"), scan_deadline, "observation-output-timeout")
             state_file.write_text(serialized)
@@ -1105,6 +1319,8 @@ def lifetime_command(action, state_file, volume=None, argument=None):
                 raise DiagnosticError("observation-rows-omitted")
             if stage in STOP_STAGES:
                 require_shutdown_rows(scan["total"])
+            if stable_report:
+                write_lifetime_failure(stable_report, scan_deadline)
         except DiagnosticError as error:
             raise DiagnosticError(f"{stage}: {error}") from error
 
@@ -1159,13 +1375,20 @@ def scan_application(pid, salt, expected, stage, volume, scan):
 
 def lifetime_scan(volume):
     request = decode_report(sys.stdin.buffer.read(DIAGNOSTIC_BYTES + 1))
-    if (not isinstance(request, dict) or request.keys() != {"salt", "gallery", "pid", "application", "request"}
+    if (not isinstance(request, dict)
+            or request.keys() - {"attribution"} != {"salt", "gallery", "pid", "application", "request"}
             or not isinstance(request["salt"], str) or not FINGERPRINT.fullmatch(request["salt"])
             or type(request["pid"]) is not int or not 0 < request["pid"] < 2**31
             or not valid_observation_request(request["request"])
             or (request["application"] is not None and not valid_opaque_id(request["application"]))):
         raise DiagnosticError("invalid-observation-request")
     binding = request["request"]
+    attribution = request.get("attribution")
+    if "attribution" in request and (binding["stage"] not in OWNER_STAGES or not isinstance(attribution, list)
+                                     or len(attribution) != 3 or any(type(i) is not int for i in attribution)
+                                     or not 0 < attribution[0] < 2**31 or attribution[1] < 0
+                                     or not 0 < attribution[2] < 2**31):
+        raise DiagnosticError("invalid-observation-request")
     started = clock_ns()
     if started < binding["requested_ns"]:
         raise DiagnosticError("invalid-observation-timing")
@@ -1174,21 +1397,44 @@ def lifetime_scan(volume):
     salt = bytes.fromhex(request["salt"])
     gallery = set() if request["gallery"] == [] else set(check_gallery(request["gallery"]))
     categorize = lambda relative: diagnostic_category(relative, gallery)
+    # The outer timeout can be earlier than the request deadline. Skip
+    # optional reads as that budget runs out.
+    owner_deadline = min(deadline, binding["requested_ns"] / 1e9 + SCAN_TIMEOUT) - 0.15
     attempts = []
+    owner_attempts = {} if attribution else None
+    before = {}
+
+    def report_census(reason):
+        if owner_attempts and clock() < owner_deadline:
+            try:
+                after = owner_evidence(request, salt, owner_deadline)
+                owner_report(attempts, owner_attempts, before, after, salt)
+            except Exception:
+                # Optional evidence must never replace the census result.
+                for attempt in attempts:
+                    attempt.pop("owners", None)
+        write_lifetime_failure({"request": binding, "failure": reason, "attempts": attempts}, deadline)
 
     def scan_descriptors():
-        return lifetime_rows(census_groups(volume, categorize, deadline=deadline,
-                                          sweep_diagnostics=attempts, experiment=True), salt)
+        if attribution and clock() < owner_deadline:
+            try:
+                before.update(owner_evidence(request, salt, owner_deadline))
+            except Exception:
+                pass
+        return lifetime_rows(census_groups(volume, categorize, deadline=deadline, sweep_diagnostics=attempts,
+                                          experiment=True, owner_attempts=owner_attempts), salt)
 
     try:
         require_host_procfs()
         scan = scan_application(request["pid"], salt, request["application"], binding["stage"], volume, scan_descriptors)
     except CensusIncomplete as error:
         reason = LIFETIME_CENSUS_FAILURES[3 if isinstance(error, CensusUnstable) else 2]
-        write_lifetime_failure({"request": binding, "failure": reason, "attempts": attempts}, deadline)
+        report_census(reason)
         raise
     encoded = json.dumps(scan | {"request": binding, "start": started, "end": clock_ns()}, separators=(",", ":"))
     write_line(sys.stdout, encoded.encode("ascii"), deadline, "observation-timeout")
+    if attribution:
+        report_census("stable-descriptor-census")
 
 
 WRITER_REPORT_ROWS = 8
@@ -1626,6 +1872,76 @@ def milestone_self_test(gallery):
     assert reached == ["article-receipt", "hero-redirect"]
     writer.assert_called_once()
     assert json.loads(writer.call_args.args[1])["stage"] == "article-receipt"
+
+
+def publication_cleanup_precedence_self_test(root, gallery):
+    state_file = root / "publication-cleanup-state.json"
+    lifetime_command("init", state_file, argument="321")
+    state = json.loads(state_file.read_text()) | {"application": "a" * 32}
+    markers = [{"run": state["run"], "seq": seq, "stage": stage, "nonce": f"{seq:032x}"}
+               for seq, stage in enumerate(MILESTONES, 1)]
+    markers[0]["gallery"] = gallery
+    lines = [json.dumps(marker).encode("ascii") for marker in markers]
+
+    for census_failed, cleanup_failed, report_channel in (
+            (True, True, "open"), (True, False, "open"), (False, True, "open"), (False, False, "open"),
+            (True, True, "closed"), (True, True, "missing")):
+        state_file.write_text(json.dumps(state))
+        sampled = []
+
+        def scan(_volume, request, _deadline, **_options):
+            request = json.loads(request)
+            binding = request["request"]
+            stage = binding["stage"]
+            sampled.append(stage)
+            if census_failed and stage == "hero-redirect":
+                raise DiagnosticError("observation-timeout")
+            now = clock_ns()
+            return json.dumps({"request": binding, "start": now, "end": now, "application": request["application"],
+                               "total": 0, "omitted": 0, "rows": []}).encode("ascii")
+
+        with tempfile.TemporaryFile() as child_input, tempfile.TemporaryFile() as child_output, \
+                tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+            child = Mock(pid=987654, returncode=None, stdin=child_input, stdout=child_output)
+
+            def wait(*, timeout):
+                if timeout == 1 and cleanup_failed:
+                    raise subprocess.TimeoutExpired(["/private-fixture/command", "987654"], timeout)
+                child.returncode = 0
+                return 0
+
+            child.wait.side_effect = wait
+            if report_channel == "closed":
+                stderr.close()
+            with patch.object(subprocess, "Popen", return_value=child) as launch, \
+                    patch.object(os, "killpg") as kill, patch.object(signal, "signal"), \
+                    patch.dict(os.environ, RECOVERY_ATTRIBUTION_SHELL="321"), \
+                    patch.dict(main.__globals__, bounded_line=Mock(side_effect=[*lines, None]), run_lifetime_scan=scan), \
+                    patch.object(sys, "stdout", stdout), \
+                    patch.object(sys, "stderr", None if report_channel == "missing" else stderr), \
+                    patch.object(sys, "argv", ["fixture", "lifetime", str(state_file), str(root), "publish:fixture"]):
+                assert main() == (1 if census_failed or cleanup_failed else None)
+
+            launch.assert_called_once()
+            assert launch.call_args.kwargs["start_new_session"] is True
+            assert child.wait.call_args.kwargs == {"timeout": 1}
+            assert child.wait.call_count == (1 if census_failed else 2)
+            assert child_input.closed and child_output.closed
+            if census_failed:
+                kill.assert_called_once_with(child.pid, signal.SIGKILL)
+                assert sampled == list(MILESTONES[:2])
+            else:
+                kill.assert_not_called()
+                assert sampled == list(MILESTONES)
+            if report_channel == "open":
+                expected = []
+                if cleanup_failed:
+                    secondary = "secondary cleanup failure: " if census_failed else ""
+                    expected.append(f"FFG lifetime observation failed: {secondary}diagnostic-child-cleanup-timeout")
+                if census_failed:
+                    expected.append("FFG lifetime observation failed: hero-redirect: observation-timeout")
+                stderr.seek(0)
+                assert stderr.read().decode("ascii").splitlines() == expected
 
 
 def descriptor_race_self_test(volume, category):
@@ -2423,6 +2739,227 @@ def lifetime_failure_transport_self_test(volume):
         assert log.tell() == 0
 
 
+def owner_attribution_self_test(root):
+    proc, groups = root / "proc", root / "groups"
+    ffg = "/system.slice/docker-" + "a" * 64 + ".scope"
+    docker = DOCKER_GROUPS[0]
+    salt = bytes(32)
+    request = {"attribution": [32, 32, 31], "pid": 50, "application": opaque_id(salt, 50, 50),
+               "request": {"stage": "hero-redirect"}}
+
+    def process(pid, parent, group="/other", *, started=None):
+        directory = proc / str(pid)
+        directory.mkdir(parents=True, exist_ok=True)
+        fields = [b"S", str(parent).encode(), *([b"0"] * 17), str(started or pid).encode()]
+        (directory / "stat").write_bytes(b"0 (same private name) " + b" ".join(fields))
+        (directory / "cgroup").write_text(f"0::{group}\n")
+
+    for pid, parent in ((30, 0), (31, 30), (32, 31), (33, 32), (70, 0)):
+        process(pid, parent)
+    process(50, 0, ffg)
+    process(51, 50, ffg)
+    process(60, 0, docker)
+    process(61, 0, docker)
+    for group, members in ((ffg, "50\n51\n"), (docker, "60\n")):
+        directory = groups / group.lstrip("/")
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "cgroup.procs").write_text(members)
+    namespace = owner_evidence.__globals__
+    with patch.dict(namespace, PROC=proc, CGROUP_ROOT=groups, clock=lambda: 1), patch.object(os, "getpid", return_value=33):
+        before = owner_evidence(request, salt, 2)
+        unchanged = owner_evidence(request, salt, 2)
+        process(51, 0)
+        process(32, 30, started=320)
+        (proc / "60" / "stat").unlink()
+        changed = owner_evidence(request, salt, 2)
+        removed = owner_evidence(request | {"request": {"stage": "after-removal"}}, salt, 2)
+    roles = {pid: next(iter(proof))[0] for (pid, _), proof in before.items()}
+    assert roles == {30: "runner-host", 31: "runner-host", 32: "scanner-supervisor", 33: "scanner-supervisor",
+                     50: "ffg", 51: "ffg", 60: "docker"}
+    assert before == unchanged
+    assert not ({(30, 30), (31, 31), (32, 32), (51, 51), (60, 60)} & changed.keys())
+    assert (33, 33) in changed and (50, 50) not in removed
+
+    first = ({}, {51: (51, True, {str(i): (i, ("7",)) for i in range(12)}, {})})
+    second = ({}, {51: (51, True, {str(i): (i, ("8",)) for i in range(12)}, {})})
+    counts, owners = {}, {}
+    mismatch = census_snapshot_changes(first, second, counts, owners)
+    assert counts == {"host-process-without-observed-publication-handles": 1, "descriptor-table": 12}
+    assert owners == {(51, 51): 12}
+    attempt = {"mismatch": mismatch, "counts": counts, "phase": "between-sweeps"}
+    owner_report([attempt], {0: owners}, before, unchanged, salt)
+    token = opaque_id(salt, "owner", 51, 51)
+    assert attempt["owners"] == {"rows": [[token, "ffg", 12]], "omitted": 0, "role_totals": {"ffg": [1, 12]}}
+    assert valid_owner_report(attempt)
+    for altered in ([51, "ffg", 12], [token, "/private-path", 12], [token, "ffg", 11]):
+        assert not valid_owner_report(attempt | {"owners": attempt["owners"] | {"rows": [altered]}})
+    owner_report([attempt], {0: owners}, before, changed, salt)
+    assert attempt["owners"]["rows"] == [[token, "unknown", 12]]
+    owner_report([attempt], {0: {(70, 70): 12}}, before, unchanged, salt)
+    assert attempt["owners"]["rows"][0][1] == "unknown"
+
+    for replacement in ((90, True, second[1][51][2], {}), (51, True, {}, {}), None):
+        counts, owners = {}, {}
+        categories = census_snapshot_changes(first, ({}, {} if replacement is None else {51: replacement}), counts, owners)
+        if replacement is not None and replacement[0] == 90:
+            assert "pid-reuse" in categories and owners == {(51, None): 12}
+        else:
+            assert categories and not owners
+
+    hosts = range(100, 106)
+    snapshots = [({}, {pid: (pid, True, {"1": (1, (slot,))}, {}) for pid in hosts}) for slot in ("3", "4")]
+    counts, owners = {}, {}
+    mismatch = census_snapshot_changes(*snapshots, counts, owners)
+    assert counts["descriptor-table"] == len(owners) == 6
+    proof = {(105, 105): {("docker", "bounded-proof")}}
+    many = {"mismatch": mismatch, "counts": counts, "phase": "between-sweeps"}
+    owner_report([many], {0: owners}, proof, proof, salt)
+    assert many["owners"]["rows"][0] == [opaque_id(salt, "owner", 105, 105), "docker", 1]
+    assert many["owners"]["role_totals"] == {"docker": [1, 1], "unknown": [5, 5]}
+    assert many["owners"]["omitted"] == 1 and valid_owner_report(many)
+    proof.update({(pid, pid): {("docker", "bounded-proof")} for pid in range(100, 106)})
+    proof[(100, 100)] = {("ffg", "bounded-proof")}
+    owner_report([many], {0: owners}, proof, proof, salt)
+    capped = many["owners"]
+    assert len(capped["rows"]) == 5 and all(row[1] == "docker" for row in capped["rows"])
+    assert capped["role_totals"] == {"docker": [5, 5], "ffg": [1, 1]}
+    assert capped["omitted"] == 1 and valid_owner_report(many)
+    owner_report([many], {0: dict(reversed(tuple(owners.items())))}, proof, proof, salt)
+    assert many["owners"] == capped
+
+    unstable = task_owner_continuity_self_test(proc, before, salt)
+
+    binding = observation_request("b" * 32, "hero-redirect", clock() + 5)
+    payload = request | {"request": binding, "salt": salt.hex(), "gallery": []}
+    incomplete = CensusIncomplete("/private-path")
+    for sequence, status in (([first, second, unstable, first], 3), ([first, second, incomplete], 2),
+                             ([first, second, second], None)):
+        for enabled in (False, True):
+            probe = Mock(return_value=before)
+            sweep = Mock(side_effect=sequence)
+            body = payload if enabled else {key: value for key, value in payload.items() if key != "attribution"}
+            capture = Mock(wraps=owner_report, side_effect=ValueError("/private-path") if status == 2 else None)
+            with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, \
+                    patch.dict(namespace, require_host_procfs=lambda: None, diagnostic_sweep=sweep, owner_evidence=probe,
+                               owner_report=capture,
+                               scan_application=lambda _p, _s, app, _stage, _v, scan: scan() | {"application": app}), \
+                    patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(body).encode()))), \
+                    patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr), \
+                    patch.object(sys, "argv", ["fixture", "lifetime-scan", str(root)]):
+                observed = main()
+                assert (observed, sweep.call_count) == (status, len(sequence)), (status, enabled, observed, sweep.call_count)
+                assert probe.call_count == (2 if enabled else 0)
+                stdout.seek(0)
+                assert bool(stdout.read()) == (status is None)
+                stderr.seek(0)
+                raw = stderr.read()
+                assert b"/private-path" not in raw
+                if enabled or status is not None:
+                    report = json.loads(raw)
+                    assert valid_lifetime_failure_attempts(report["attempts"], report["failure"])
+                    assert ("owners" in report["attempts"][1]) == (enabled and status != 2)
+                    stderr.seek(0)
+                    assert read_lifetime_failure(stderr.fileno(), binding, report["failure"], clock() + 1,
+                                                 attribution=enabled) == report["attempts"]
+                    if enabled and status != 2:
+                        stderr.seek(0)
+                        assert read_lifetime_failure(stderr.fileno(), binding, report["failure"], clock() + 1) is None
+                        stderr.seek(0)
+                        report["attempts"][1]["owners"]["rows"][0][0] = "/private-path"
+                        stderr.write(json.dumps(report).encode("ascii") + b"\n")
+                        stderr.truncate()
+                        stderr.seek(0)
+                        assert read_lifetime_failure(stderr.fileno(), binding, report["failure"], clock() + 1,
+                                                     attribution=True) is None
+
+
+def task_owner_continuity_self_test(proc, evidence, salt):
+    task = proc / "51" / "task" / "52"
+    directory = task / "fd"
+    directory.mkdir(parents=True)
+    target = proc / "unrelated"
+    target.touch()
+    (directory / "12").symlink_to(target)
+    state = TaskState(b"S", 1, 52)
+    original_iterdir = Path.iterdir
+    for case, final in (("gone", None), ("unverified", CensusIncomplete("private task")), ("live", state)):
+        second = FileNotFoundError() if case == "gone" else iter(())
+        listings = Mock(side_effect=[original_iterdir(directory), second])
+        verify = Mock(side_effect=[state, final])
+
+        def list_directory(path):
+            return listings() if path == directory else original_iterdir(path)
+
+        with patch.object(Path, "iterdir", list_directory), \
+                patch.dict(task_descriptors.__globals__, same_task=verify, diagnostic_descriptor=lambda *_: None):
+            try:
+                task_descriptors(task, state, {}, proc, (0, 0), True, 51, capture_owner=True)
+            except CensusUnstable as error:
+                assert error.category == "descriptor-table" and listings.call_count == verify.call_count == 2
+                owner = (51, 51) if case == "live" else None
+                assert error.owner == owner
+                attempt = {"interrupted": ["descriptor-table"], "phase": "within-sweep", "counts": {"descriptor-table": 1}}
+                owner_report([attempt], {0: {error.owner or (0, None): 1}}, evidence, evidence, salt)
+                assert attempt["owners"]["rows"][0][1] == ("ffg" if owner else "unknown")
+                if owner:
+                    return error
+            else:
+                raise AssertionError("changing slots were accepted")
+
+
+def stable_attribution_transport_self_test(root):
+    state_file = root / "attribution-state.json"
+    lifetime_command("init", state_file, argument="321")
+    state = json.loads(state_file.read_text()) | {"application": "a" * 32}
+    child_code = """
+import json, sys, time
+case = sys.argv[1]
+request = json.load(sys.stdin)
+binding = request["request"]
+now = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+report = {"request": binding, "start": now, "end": now, "total": 0, "omitted": 0, "rows": [],
+          "application": request["application"]}
+if case == "invalid-application":
+    report["application"] = "b" * 32
+if case in ("invalid-with-sideband", "success"):
+    print(json.dumps({"request": binding, "failure": "stable-descriptor-census",
+                      "attempts": [{"baseline": True}, {"matched": True, "phase": "between-sweeps"}]}),
+          file=sys.stderr, flush=True)
+if case != "missing":
+    text = {"empty-object":"{}", "malformed":"{bad", "invalid-with-sideband":"{}"}.get(case, json.dumps(report))
+    print(text, end="" if case == "truncated" else "\\n")
+sys.exit(3 if case == "nonzero" else 0)
+"""
+    launch = subprocess.Popen
+    for case, error in (
+            ("empty-object", "invalid-observation-report"), ("malformed", "invalid-observation-report"),
+            ("invalid-application", "application-identity-unverified"),
+            ("invalid-with-sideband", "invalid-observation-report"), ("missing", "invalid-observation-report"),
+            ("truncated", "invalid-observation-report"), ("nonzero", "unstable-descriptor-census"),
+            ("success", None)):
+        state_file.write_text(json.dumps(state))
+
+        def scan_child(_command, **kwargs):
+            return launch([sys.executable, "-c", child_code, case], **kwargs)
+
+        with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, \
+                patch.object(subprocess, "Popen", side_effect=scan_child), \
+                patch.dict(os.environ, RECOVERY_ATTRIBUTION_SHELL="321"), \
+                patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
+            observe = lambda: lifetime_command("sample", state_file, root, "hero-redirect")
+            if error:
+                rejected_diagnostic(observe, f"hero-redirect: {error}")
+                stdout.seek(0)
+                assert not stdout.read()
+                stderr.seek(0)
+                assert b"stable-descriptor-census" not in stderr.read().replace(b"unstable-descriptor-census", b"")
+            else:
+                observe()
+                stderr.seek(0)
+                report = json.load(stderr)
+                assert report["result"] == "stable-descriptor-census" and report["attempts"][-1]["matched"]
+
+
 def lifetime_self_test():
     salt = bytes(32)
     gallery = [hashlib.sha256(str(i).encode()).hexdigest() for i in range(65)]
@@ -2535,6 +3072,9 @@ def lifetime_self_test():
         transport_self_test(volume)
         lifetime_failure_census_self_test(volume)
         lifetime_failure_transport_self_test(volume)
+        owner_attribution_self_test(volume / "owners")
+        stable_attribution_transport_self_test(volume)
+        publication_cleanup_precedence_self_test(volume, gallery)
 
     census_policy_self_test()
     print("Portable lifetime controls passed: milestone binding and deadlines, descriptor races and identity, "

@@ -297,6 +297,38 @@ test('forward recovery measurement follows startup, HTTP verification, shutdown 
   assert.match(section, /^restore .*\n\s*job .*fingerprint.*\n\s*start_app .*forward-restored-startup\n\s*docker exec .*http-post.*\n\s*stop_app .*\n\s*job .*fingerprint.*\n\s*record_usage "after \$site forward recovery"/);
 });
 
+test('FFG attribution restores a fresh volume and exits before the candidate checkpoint', () => {
+  const mode = harness.match(/^attribution_replay=no\n[\s\S]+?(?=^for source in )/m)?.[0];
+  const phases = harness.match(/^    stop_app "\$app" "\$source"\n[\s\S]+?(?=^    record_usage "after \$site publication observations")/m)?.[0];
+  assert.ok(mode && phases);
+  for (const cleanupStatus of [0, 1]) {
+    const result = runCase([String.raw`
+      trap finish EXIT
+      RECOVERY_SUITE=ffg-census-attribution
+      GITHUB_REF=refs/heads/dev/phase2-media-infrastructure-wip
+      candidate_sha=target GITHUB_SHA=target BASHPID=123
+      GITHUB_STEP_SUMMARY=$scratch/step-summary
+      app=app old=historical-image new=candidate-image source=seeded-volume migrated=restored-volume
+      fail() { printf '%s\n' "$*" >&2; exit 90; }
+      stop_app() { printf 'stop %s\n' "$*"; }
+      checkpoint() { printf 'checkpoint %s\n' "$*"; }
+      restore() { printf 'restore %s\n' "$*"; }
+      job() { printf 'job %s\n' "$*"; }
+      start_app() { printf 'start %s\n' "$*"; }
+      publish_observed_ffg() { printf 'publish %s\n' "$*"; }
+      stop_observed_app() { printf 'shutdown %s\n' "$*"; }
+      record_usage() { :; }
+      usage_report() { printf 'synthetic usage report'; }
+      docker() { fail 'unexpected Docker execution'; }
+    `, 'cleanup_status=' + cleanupStatus, mode, '[[ "${sites[*]}" == ffg ]] || exit 91', 'site=ffg', phases,
+      'fail "replay advanced beyond its shutdown boundary"'].join('\n'), cleanupStatus);
+    assert.match(result.stdout, /stop app seeded-volume\ncheckpoint ffg historical-image seeded-volume pre\nrestore ffg candidate-image pre restored-volume\njob candidate-image restored-volume  fs-probe ffg\njob candidate-image restored-volume  migrate ffg\nstart app candidate-image restored-volume ffg pre-publication-startup\npublish app restored-volume\nshutdown app restored-volume \/synthetic-volume/);
+    assert.match(result.stdout, /scoped cleanup/);
+    assert.doesNotMatch(result.stdout + result.stderr, /checkpoint ffg candidate-image|\btta\b|unexpected Docker execution|advanced beyond/);
+    assert.equal(result.stderr.includes('resource cleanup failed independently'), Boolean(cleanupStatus));
+  }
+});
+
 test('resource metrics run inside one bounded foreground command and complete before census', () => {
   const reader = shellFunction('read_usage');
   assert.match(reader, /sudo -n timeout --foreground -k 1s 5s python3 -c/);

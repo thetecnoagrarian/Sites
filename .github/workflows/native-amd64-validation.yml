@@ -17,6 +17,7 @@ on:
           - census
           - census-provenance
           - census-provenance-fault
+          - ffg-census-attribution
         default: validation
 
 permissions:
@@ -933,7 +934,7 @@ jobs:
 
   rehearse-recovery:
     name: Rehearse isolated recovery on native Linux AMD64
-    if: ${{ inputs.suite == 'recovery' }}
+    if: ${{ inputs.suite == 'recovery' || inputs.suite == 'ffg-census-attribution' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -973,6 +974,8 @@ jobs:
 
       - name: Rehearse stopped-site recovery
         working-directory: harness
+        env:
+          RECOVERY_SUITE: ${{ inputs.suite }}
         run: bash tests/native-amd64-recovery.sh ../candidate ../historical
 
       - name: Clean up rehearsal resources
