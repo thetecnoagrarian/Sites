@@ -19,17 +19,19 @@ import { compileTrustedRateLimitMatcher } from './utils/trusted-rate-limit.js';
 import { setDatabase } from './models/db.js';
 import { initializeDatabase } from './database/init.js';
 import { attachUser } from './middleware/auth.js';
-import { createGalleryPhotoUpload, createUploadMiddleware } from './middleware/upload.js';
+import { createGalleryPhotoUpload, createUploadBudget, createUploadMiddleware } from './middleware/upload.js';
 import { mountMediaServing } from './middleware/media-serving.js';
 import { isGalleryMediaRequest } from './admin/gallery-drafts.js';
 import { createPostMediaGrantProvider } from './models/media-publication.js';
 import Post from './models/post.js';
 import Category from './models/category.js';
 import logger from './utils/logger.js';
-import { logSafeError, readDiagnosticProperty } from './utils/error-diagnostics.js';
+import { diagnosticMethod, diagnosticRoute, logSafeError, readDiagnosticProperty } from './utils/error-diagnostics.js';
 
 morgan.token('blog-client-ip', req => req.clientIp);
-const accessLogFormat = morgan.combined.replace(':remote-addr', ':blog-client-ip');
+morgan.token('blog-method', diagnosticMethod);
+morgan.token('blog-route', diagnosticRoute);
+const accessLogFormat = ':blog-client-ip :blog-method :blog-route :status :res[content-length] :response-time ms';
 
 export function createGlobalErrorHandler(log = logger) {
     return (err, req, res, next) => {
@@ -304,10 +306,10 @@ export function createBlogApp(config) {
     });
 
     // Multer middleware for multipart/form-data parsing (MUST come after CSRF)
-    const upload = createUploadMiddleware(path.join(uploadsPath, 'temp'));
-    // Export upload middleware for routes that need it
-    app.locals.upload = upload;
-    if (galleryAdminTraffic) app.locals.galleryPhotoUpload = createGalleryPhotoUpload(path.join(uploadsPath, 'temp'));
+    const temporaryUploads = path.join(uploadsPath, 'temp');
+    const uploadBudget = createUploadBudget();
+    app.locals.upload = createUploadMiddleware(temporaryUploads, { budget: uploadBudget });
+    if (galleryAdminTraffic) app.locals.galleryPhotoUpload = createGalleryPhotoUpload(temporaryUploads, uploadBudget);
     app.locals.uploadsPath = uploadsPath;
 
     // Make CSRF token available to all templates
@@ -482,7 +484,7 @@ export function createBlogApp(config) {
 
         // Check for sensitive file requests
         if (sensitivePaths.some(path => pathLower.includes(path))) {
-            logger.warn(`Sensitive file access attempt: ${req.path} from ${clientIP}`);
+            logger.warn({ clientIP }, 'Sensitive file access attempt');
             return res.status(404).json({ error: 'Not found' });
         }
 
@@ -495,7 +497,7 @@ export function createBlogApp(config) {
         ];
 
         if (botPatterns.some(pattern => pattern.test(userAgent))) {
-            logger.info(`Crawler/tool user agent allowed: ${userAgent} from ${clientIP} on ${req.path}`);
+            logger.info({ clientIP, route: diagnosticRoute(req) }, 'Crawler/tool user agent allowed');
         }
         
         next();
@@ -535,7 +537,7 @@ export function createBlogApp(config) {
         if (finalized) throw new Error('Application routes are already finalized');
         // Preserve not-found behavior; rendering failures reach the final handler too.
         app.use((req, res) => {
-            logger.warn({ url: req.url }, '404 Not Found');
+            logger.warn({ route: diagnosticRoute(req) }, '404 Not Found');
             res.status(404).render('404');
         });
         app.use(createGlobalErrorHandler());

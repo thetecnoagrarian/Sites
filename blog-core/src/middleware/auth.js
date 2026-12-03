@@ -5,7 +5,6 @@ import { logSafeError } from '../utils/error-diagnostics.js';
 export const isAuthenticated = (req, res, next) => {
     console.log('isAuthenticated middleware', {
         method: req.method,
-        path: req.originalUrl || req.url,
         hasUserId: !!req.session?.userId
     });
     if (!req.session.userId) {
@@ -44,7 +43,6 @@ export const attachUser = async (req, res, next) => {
 export const isAdmin = (req, res, next) => {
     console.log('isAdmin middleware called', {
         method: req.method,
-        path: req.originalUrl || req.url,
         hasUserId: !!req.session?.userId
     });
     if (!req.session.userId) {

@@ -345,9 +345,8 @@ error handler exactly once, then rejects late application route registration.
 The small native-Promise `asyncHandler` forwards Express 4 route/callback
 rejections to that boundary. Error-template failures use a bounded text fallback;
 an already-started failed response is closed without forwarding a private stack.
-This diagnostic boundary does not change request/access logging: Morgan and site
-request loggers still retain raw query values. A separate narrow access-log
-privacy correction remains required before production release.
+The final error handler is separate from the request/access and analytics
+privacy controls described in the deployment runbook.
 
 Synthetic HTTP tests cover confidentiality before acceptance, rejected/stale
 saves, cancellation, multi-file failure, actual response loss, duplicate/concurrent
@@ -377,10 +376,14 @@ writers; they do not sandbox a privileged process replacing paths between calls.
 implementation below keeps new candidates private until manifest acceptance.
 Legacy directories retain compatibility serving; their historical publication
 facts and confidentiality cutover still require a separate inventory. Retention grows
-without bound. The existing 25-file/50 MiB-per-file defaults permit about 1.22 GiB
-of raw inputs per request, without aggregate/in-flight admission budgets. Setting
-those budgets is a separate pre-deployment gate, not an arbitrary limit change
-in this slice. No cleanup job, gallery HTTP upload/editor/rendering, dependency,
+without bound. The shared app now caps each ordinary editorial multipart request at
+128 MiB total and hero requests at the configured per-file limit plus 1 MiB,
+with the 128 MiB ceiling. Each site process admits up to four multipart
+uploads with a combined reservation of 256 MiB across ordinary, hero, and
+gallery routes. Known-length requests reserve their framed body size and
+chunked requests reserve their route cap. Reservations last through media
+processing and request-owned cleanup. Check live ingress body limits,
+buffering, timeouts, and available storage before rollout. No cleanup job, gallery HTTP upload/editor/rendering, dependency,
 nginx or Docker change is introduced. Private storage stays in uploads for
 recursive backup coverage. Release also requires final post-authority review,
 hero-authority review, legacy cutover checks, isolated Docker and restore verification,

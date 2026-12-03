@@ -598,7 +598,7 @@ async function diagnosticCapture(run) {
     logger.error = (data, message) => { records.push(structuredClone(data)); diagnostic.push(formatWithOptions({ colors: false }, data, message)); };
     console.error = (...args) => diagnostic.push(formatWithOptions({ colors: false }, ...args));
     console.log = (...args) => {
-        // Request/access logging is deliberately unchanged and separately assessed.
+        // Capture the router authentication logs separately from error diagnostics.
         const isAccess = typeof args[0] === 'string'
             && /^(isAdmin|isAuthenticated|ADMIN ROUTER REQUEST:)/.test(args[0]);
         (isAccess ? access : diagnostic).push(formatWithOptions({ colors: false }, ...args));
@@ -690,7 +690,8 @@ test('ordinary update SQL failure retains content and uses bounded route diagnos
     assert.equal(captured.value.location, `/admin/posts/${f.postId}/edit`);
     assert.ok(captured.records.some(row => row.route === 'editorial-update' && row.errorCode === 'SQLITE_CONSTRAINT'));
     assert.deepEqual(service.snapshot(f.postId), before);
-    assert.ok(captured.access.some(line => line.includes(privateSentinels.query)), 'The separately deferred query-log gap stays visible');
+    assert.ok(captured.access.some(line => line.includes('isAdmin middleware called')));
+    assert.equal(captured.access.some(line => line.includes(privateSentinels.query)), false);
 });
 
 for (const phase of ['binding', 'confirmation', 'cancellation']) {

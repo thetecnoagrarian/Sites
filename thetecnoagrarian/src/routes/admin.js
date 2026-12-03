@@ -4,12 +4,6 @@ import Analytics from '../models/analytics.js';
 
 const router = express.Router();
 
-// Top-level logger for all admin requests
-router.use((req, res, next) => {
-  console.log('ADMIN ROUTER REQUEST:', req.method, req.originalUrl);
-  next();
-});
-
 // Note: isAdmin middleware is imported from ../middleware/auth
 
 // Protect all admin routes

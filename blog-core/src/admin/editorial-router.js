@@ -3,7 +3,7 @@ import express from 'express';
 import multer from 'multer';
 import { isAdmin } from '../middleware/auth.js';
 import { createEditorialService } from '../models/editorial-service.js';
-import { cleanupOwnedUploads } from '../middleware/owned-upload.js';
+import { cleanupOwnedUploads, verifyUploadCsrfToken } from '../middleware/upload.js';
 import PublicPerson from '../models/public-person.js';
 import Post from '../models/post.js';
 import Category from '../models/category.js';
@@ -305,12 +305,14 @@ export function createEditorialAdminRouter({ allowOverwrite = false, bodyGallery
             if (error) {
                 logSafeError(error, { request: req });
                 await cleanupOwnedUploads(req);
+                if (res.destroyed) return;
+                if (error.uploadStatus) return res.status(error.uploadStatus).json({ error: error.message });
                 req.flash('error', error instanceof multer.MulterError
                     ? 'Image upload exceeds the configured limit' : error.message);
                 return res.redirect(req.params.id
                     ? `/admin/posts/${req.params.id}/edit` : '/admin/posts/new');
             }
-            if (!req.verifyCsrfToken(req.body?._csrf)) {
+            if (!await verifyUploadCsrfToken(req)) {
                 await cleanupOwnedUploads(req);
                 return res.status(403).json({ error: 'Invalid CSRF token' });
             }

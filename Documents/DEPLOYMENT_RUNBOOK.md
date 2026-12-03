@@ -446,6 +446,19 @@ receipts and operations allocated by editor visits. No automatic cleanup, quota
 or history truncation is introduced. Confirm bounded diagnostics are captured
 durably with an explicit retention policy; stdout alone is insufficient.
 
+The application access log records normalized client address, fixed route
+family and method, status, size, and latency. It omits request targets and
+referrers. New analytics records count successful public pages, use only
+HTTP(S) referrer origins without userinfo, and key visitors by a session
+digest. Existing logs and analytics rows are not rewritten here.
+The nginx example logs client address, status, bytes, and latency and
+disables per-request error output on its virtual hosts because nginx error
+messages can embed the raw request line. Before rollout, the owner must
+verify effective formats on all active ingress virtual hosts and locations,
+including any inherited or parallel sinks, and verify that the application's
+sanitized diagnostics are retained with explicit size or time limits. The
+repository example does not configure live nginx or runtime log rotation.
+
 Once v2 is accepted, require a v2-capable FFG rollback image. Older readers reject
 the v2 shape and older writers/reset behavior can lose authority history. An
 older-image-only rollback is therefore unsafe without a separately reviewed

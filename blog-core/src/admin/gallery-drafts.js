@@ -142,6 +142,7 @@ export function mountGalleryDrafts(router, { validatePlacement, renderPreview })
             editable(readDraft(req.params.id, editor));
             parsed = await req.app.locals.galleryPhotoUpload(req, res);
             const { fields, file, error } = parsed;
+            if (error?.uploadStatus) fail(error.message, error.uploadStatus);
             if (error?.galleryStatus) throw error;
             if (error?.code?.startsWith('LIMIT_')) fail('Photo upload exceeds a multipart limit.', 413);
             if (error || !file) fail('Upload one supported image within the site file size limit.');

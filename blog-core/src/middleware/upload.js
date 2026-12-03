@@ -6,14 +6,102 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { ownedUploadDirectory, reserveUploadFilename, recordOwnedUpload,
-    removeOwnedUpload, cleanupOwnedUploads, trackOwnedUploadWork } from './owned-upload.js';
-export { cleanupOwnedUploads };
+    removeOwnedUpload, cleanupOwnedUploads as removeOwnedFiles, trackOwnedUploadWork } from './owned-upload.js';
+const MiB = 1024 * 1024;
+const defaultFileSize = 50 * MiB;
+const editorialRequestLimit = 128 * MiB;
+const configuredFileSize = () => Math.max(1, parseInt(process.env.MAX_FILE_SIZE) || defaultFileSize);
+const admitted = new WeakMap();
 
-const defaultFileSize = 50 * 1024 * 1024;
-const configuredFileSize = () => parseInt(process.env.MAX_FILE_SIZE) || defaultFileSize;
+export function createUploadBudget() {
+    let bytes = 0;
+    let active = 0;
+    return size => {
+        if (active >= 4 || size > 256 * MiB - bytes) return null;
+        bytes += size;
+        active += 1;
+        return () => {
+            bytes -= size;
+            active -= 1;
+        };
+    };
+}
+
+export function cleanupOwnedUploads(req, options) {
+    const entry = admitted.get(req);
+    if (!entry) return removeOwnedFiles(req, options);
+    // Keep the reservation until disk writers and route processing have finished.
+    entry.cleanup ??= removeOwnedFiles(entry.body, options).finally(entry.release);
+    return entry.cleanup;
+}
+
+export async function verifyUploadCsrfToken(req) {
+    try {
+        return req.verifyCsrfToken(req.body?._csrf);
+    } catch (error) {
+        // Cleanup releases admission even if it fails. Preserve the verifier exception.
+        await cleanupOwnedUploads(req).catch(() => {});
+        throw error;
+    }
+}
+
+function boundedMultipart(parse, maxBytes, reserve) {
+    return (req, res, next) => {
+        if (!req.is('multipart/form-data')) return parse(req, res, next);
+        const tooLarge = Object.assign(new Error('Upload exceeds the total request limit.'), {
+            code: 'LIMIT_REQUEST_SIZE', uploadStatus: 413
+        });
+        const reject = error => {
+            if (!res.headersSent) res.set('Connection', 'close');
+            return next(error);
+        };
+        const length = Number(req.headers['content-length']);
+        if (length > maxBytes) return reject(tooLarge);
+        // HTTP framing bounds a declared body; chunked requests reserve their full cap.
+        const release = reserve(Number.isSafeInteger(length) && length >= 0 ? length : maxBytes);
+        if (!release) return reject(Object.assign(new Error('Upload capacity is busy. Try again shortly.'), {
+            code: 'LIMIT_UPLOAD_CAPACITY', uploadStatus: 429
+        }));
+
+        let remaining = maxBytes;
+        const body = new Transform({
+            transform(chunk, encoding, callback) {
+                remaining -= chunk.length;
+                if (remaining >= 0) return callback(null, chunk);
+                if (!res.headersSent) res.set('Connection', 'close');
+                req.unpipe(body);
+                callback(tooLarge);
+            }
+        });
+        body.headers = req.headers;
+        admitted.set(req, { body, release });
+        const interrupted = () => body.destroy(new Error('Upload interrupted.'));
+        const onClose = () => { if (!req.complete) interrupted(); };
+        let finished = false;
+        const done = error => {
+            if (finished) return;
+            finished = true;
+            req.removeListener('close', onClose);
+            req.unpipe(body);
+            req.body = body.body;
+            req.file = body.file;
+            req.files = body.files;
+            if (!error) return next();
+            if (!req.complete && !res.headersSent) res.set('Connection', 'close');
+            cleanupOwnedUploads(req).then(() => next(error), next);
+        };
+        req.once('close', onClose);
+        try { parse(body, res, done); }
+        catch (error) { return done(error); }
+        if (!finished) {
+            if (req.destroyed) interrupted();
+            else req.pipe(body);
+        }
+    };
+}
 
 // Configure multer for file uploads
-export const createUploadMiddleware = (uploadsPath, { limits } = {}) => {
+export const createUploadMiddleware = (uploadsPath, { limits, budget = createUploadBudget(), requestLimit } = {}) => {
     const storage = multer.diskStorage({
         destination: (req, file, cb) => {
             ownedUploadDirectory(req, uploadsPath).then(directory => cb(null, directory), cb);
@@ -70,7 +158,7 @@ export const createUploadMiddleware = (uploadsPath, { limits } = {}) => {
         }
     };
 
-    return multer({
+    const parser = multer({
         storage,
         fileFilter,
         limits: {
@@ -78,53 +166,24 @@ export const createUploadMiddleware = (uploadsPath, { limits } = {}) => {
             ...limits
         }
     });
+    const single = parser.single.bind(parser);
+    const array = parser.array.bind(parser);
+    parser.single = name => boundedMultipart(single(name),
+        requestLimit ?? Math.min(editorialRequestLimit, parser.limits.fileSize + MiB), budget);
+    parser.array = (name, count) => boundedMultipart(array(name, count), requestLimit ?? editorialRequestLimit, budget);
+    return parser;
 };
 
-export function createGalleryPhotoUpload(uploadsPath) {
-    const configured = configuredFileSize();
-    const fileSize = configured > 0 ? Math.min(configured, defaultFileSize) : defaultFileSize;
-    const maxBytes = fileSize + 16 * 1024;
+export function createGalleryPhotoUpload(uploadsPath, budget) {
+    const fileSize = Math.min(configuredFileSize(), defaultFileSize);
     const parse = createUploadMiddleware(uploadsPath, {
+        budget, requestLimit: fileSize + 16 * 1024,
         limits: { fileSize, files: 1, fields: 2, parts: 3, fieldSize: 512, fieldNameSize: 32, fieldNestingDepth: 0 }
     }).single('photo');
-
-    return async (req, res) => {
-        if (!req.is('multipart/form-data')) return {};
-        const tooLarge = Object.assign(new Error('Photo upload exceeds the total request limit.'), { galleryStatus: 413 });
-        if (Number(req.headers['content-length']) > maxBytes) {
-            res.set('Connection', 'close');
-            return { error: tooLarge };
-        }
-        let bytes = 0;
-        const body = new Transform({
-            transform(chunk, encoding, callback) {
-                bytes += chunk.length;
-                if (bytes <= maxBytes) return callback(null, chunk);
-                res.set('Connection', 'close');
-                req.unpipe(body);
-                callback(tooLarge);
-            }
-        });
-        body.headers = req.headers;
-        const abort = () => {
-            if (!req.complete) body.destroy(new Error('Photo upload interrupted.'));
-        };
-        return new Promise(resolve => {
-            let done = false;
-            req.once('close', abort);
-            // Multer may report a stream failure before its disk writer has finished.
-            parse(body, res, error => {
-                done = true;
-                req.removeListener('close', abort);
-                req.unpipe(body);
-                resolve({ error, fields: body.body, file: body.file, cleanup: () => cleanupOwnedUploads(body) });
-            });
-            if (!done) {
-                if (!req.destroyed) req.pipe(body);
-                else abort();
-            }
-        });
-    };
+    return (req, res) => new Promise(resolve => {
+        parse(req, res, error => resolve({ error, fields: req.body, file: req.file,
+            cleanup: () => cleanupOwnedUploads(req) }));
+    });
 }
 
 // Default upload middleware for backward compatibility

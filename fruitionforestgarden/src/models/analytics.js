@@ -1,4 +1,4 @@
-import { getDatabase, logSafeError } from '@ffg/blog-core';
+import { analyticsVisitorKey, getDatabase, logSafeError, referrerOrigin } from '@ffg/blog-core';
 
 class Analytics {
     static getDb() {
@@ -53,26 +53,25 @@ class Analytics {
         `);
     }
 
-    static recordPageView(pagePath, userAgent, ipAddress, referrer) {
+    static recordPageView(pagePath, ipAddress, referrer) {
         try {
             const db = this.getDb();
             // Validate input data
             if (!pagePath || typeof pagePath !== 'string') {
-                console.warn('Invalid page path for analytics:', pagePath);
+                console.warn('Invalid page path for analytics');
                 return null;
             }
             
             // Sanitize and truncate data to prevent database issues
             const sanitizedPath = pagePath.substring(0, 500); // Limit path length
-            const sanitizedUserAgent = userAgent ? userAgent.substring(0, 500) : null;
             const sanitizedIp = ipAddress ? ipAddress.substring(0, 45) : null; // IPv6 max length
-            const sanitizedReferrer = referrer ? referrer.substring(0, 500) : null;
+            const sanitizedReferrer = referrerOrigin(referrer);
             
             const stmt = db.prepare(`
-                INSERT INTO page_views (page_path, user_agent, ip_address, referrer)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO page_views (page_path, ip_address, referrer)
+                VALUES (?, ?, ?)
             `);
-            const result = stmt.run(sanitizedPath, sanitizedUserAgent, sanitizedIp, sanitizedReferrer);
+            const result = stmt.run(sanitizedPath, sanitizedIp, sanitizedReferrer);
             
             // Verify the insert was successful
             if (result.changes === 1) {
@@ -92,13 +91,14 @@ class Analytics {
     static recordUniqueVisitor(sessionId) {
         try {
             const db = this.getDb();
+            const visitorKey = analyticsVisitorKey(sessionId);
             // Try to update existing visitor
             let stmt = db.prepare(`
                 UPDATE unique_visitors 
                 SET last_visit = CURRENT_TIMESTAMP, visit_count = visit_count + 1
                 WHERE session_id = ?
             `);
-            let result = stmt.run(sessionId);
+            let result = stmt.run(visitorKey);
             
             // If no rows were updated, insert new visitor
             if (result.changes === 0) {
@@ -106,7 +106,7 @@ class Analytics {
                     INSERT INTO unique_visitors (session_id)
                     VALUES (?)
                 `);
-                result = stmt.run(sessionId);
+                result = stmt.run(visitorKey);
             }
             
             return result;

@@ -4,7 +4,7 @@ import express from 'express';
 import { engine } from 'express-handlebars';
 import sharp from 'sharp';
 import { chromium } from '@playwright/test';
-import { promises as fs } from 'node:fs';
+import { promises as fs, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { formatWithOptions } from 'node:util';
@@ -17,8 +17,10 @@ import { compileIngressPeerTrust } from '../src/utils/client-ip.js';
 import logger from '../src/utils/logger.js';
 import User from '../src/models/user.js';
 import Post from '../src/models/post.js';
+import PublicPerson from '../src/models/public-person.js';
 import Category from '../src/models/category.js';
-import { createHeroPublicationProvider } from '../../fruitionforestgarden/src/utils/heroImageStore.js';
+import { allocateMediaOperation } from '../src/models/media-publication.js';
+import { allocateHeroOperation, createHeroPublicationProvider } from '../../fruitionforestgarden/src/utils/heroImageStore.js';
 
 const sentinels = ['ARTICLE', 'PENDING', 'CAPTION', 'PASSWORD', 'COOKIE', 'CSRF', 'TOKEN', 'QUERY', 'FILENAME', 'FILE_CONTENT'];
 const privateText = sentinels.map(value => `SYNTHETIC_ERROR_${value}`).join('|');
@@ -43,7 +45,7 @@ async function fixture(t, site, { trustedIPs, ordinaryLimit, authenticated = tru
     fixtureRoots.push(root);
     const publicPath = path.join(root, 'public'), uploadsPath = path.join(root, 'uploads'), viewsPath = path.join(root, 'views');
     await Promise.all([publicPath, uploadsPath, viewsPath].map(p => fs.mkdir(p, { recursive: true })));
-    await Promise.all(['404', '500'].map(view => fs.writeFile(path.join(viewsPath, view + '.hbs'), view)));
+    await Promise.all(['404', '500', 'error', 'search'].map(view => fs.writeFile(path.join(viewsPath, view + '.hbs'), view)));
     await fs.mkdir(path.join(viewsPath, 'layouts'));
     await fs.writeFile(path.join(viewsPath, 'layouts', 'main.hbs'), '{{{body}}}');
     await fs.writeFile(path.join(publicPath, 'synthetic.txt'), 'synthetic public asset');
@@ -72,7 +74,6 @@ async function fixture(t, site, { trustedIPs, ordinaryLimit, authenticated = tru
     const records = [], diagnostics = [], access = [], rawErrors = [];
     const original = { error: logger.error, warn: logger.warn, info: logger.info, log: console.log, consoleError: console.error };
     logger.error = (record, message) => { records.push({ ...record, message }); diagnostics.push(JSON.stringify(record)); };
-    // Access logging remains separate and deliberately unchanged.
     logger.info = (...args) => access.push(formatWithOptions({ colors: false }, ...args));
     logger.warn = (...args) => access.push(formatWithOptions({ colors: false }, ...args));
     console.log = (...args) => access.push(formatWithOptions({ colors: false }, ...args));
@@ -284,6 +285,133 @@ const heroBody = (id, csrf, bytes) => {
     body.append('heroImage', new Blob([bytes], { type: 'image/png' }), 'SYNTHETIC_ERROR_FILENAME.png');
     return body;
 };
+
+for (const [site, kind] of [['ffg', 'editorial'], ['tta', 'editorial'], ['ffg', 'hero']]) {
+    test(`${site}: ${kind} post-parse CSRF exception cleans up the owned upload and releases admission`, async t => {
+        const hero = kind === 'hero';
+        const route = hero ? '/admin/hero-image/upload' : '/admin/dashboard/posts/create';
+        const bytes = await sharp({ create: { width: 120, height: 60, channels: 3, background: '#246842' } }).png().toBuffer();
+        const verifierError = privateError(), forwarded = [], parsed = [];
+        const f = await fixture(t, site, {
+            decorateRequest(req) {
+                if (req.get('x-synthetic-csrf-fault') !== 'yes') return;
+                req.verifyCsrfToken = token => {
+                    const file = hero ? req.file : req.files?.[0];
+                    const relative = path.relative(temp, file.path).split(path.sep);
+                    assert.equal(token, csrf);
+                    assert.equal(relative.length, 2);
+                    assert.match(relative[0], /^\.operation-/);
+                    assert.ok(readFileSync(file.path).equals(bytes), 'Owned upload exists with the complete file at verification');
+                    parsed.push(relative[0]);
+                    throw verifierError;
+                };
+            },
+            registerRoutes(app) {
+                app.use((error, req, res, next) => {
+                    if (req.path === route) forwarded.push(error);
+                    next(error);
+                });
+            }
+        });
+        const temp = path.join(realpathSync(f.uploadsPath), 'temp');
+        const csrf = JSON.parse((await f.request('/__synthetic/csrf')).text).csrf;
+        const owner = f.db.prepare('SELECT id FROM users WHERE username = ?').get('synthetic').id;
+        const id = hero ? await allocateHeroOperation(f.uploadsPath, owner) : allocateMediaOperation(f.db, owner, 'create');
+        const person = hero ? null : PublicPerson.create({ publicKey: 'synthetic-author', displayName: 'Synthetic Author' });
+        const body = token => {
+            if (hero) return heroBody(id, token, bytes);
+            const form = new FormData();
+            const fields = { _csrf: token, mediaOperationId: id, title: 'Synthetic upload after verifier faults',
+                body: 'Synthetic article', created_at: '2026-01-01', 'authorIds[]': person.id,
+                'authorPositions[]': 1, publisherId: person.id };
+            for (const [name, value] of Object.entries(fields)) form.append(name, value);
+            form.append('image', new Blob([bytes], { type: 'image/png' }), 'SYNTHETIC_ERROR_FILENAME.png');
+            return form;
+        };
+        const upload = (token, headers) => f.request(route, { method: 'POST', body: body(token), headers });
+        const ownedCount = async () => (await fs.readdir(temp)).filter(name => name.startsWith('.operation-')).length;
+
+        const denied = await upload('invalid-token');
+        assert.equal(denied.status, 403);
+        assert.deepEqual(JSON.parse(denied.text), { error: 'Invalid CSRF token' });
+        assert.equal(await ownedCount(), 0);
+
+        const remaining = [];
+        for (let attempt = 0; attempt < 4; attempt++) {
+            const failure = await upload(csrf, { 'x-synthetic-csrf-fault': 'yes' });
+            assert.equal(failure.status, 500);
+            assert.equal(failure.text, '500');
+            remaining.push(await ownedCount());
+        }
+        assert.equal(new Set(parsed).size, 4, 'Each verifier must run on a separately owned temporary file');
+        assert.equal(forwarded.length, 4);
+        assert.ok(forwarded.every(error => error === verifierError), 'The final error path receives the original verifier exception');
+        assert.equal(f.records.filter(row => row.message === 'Global Error Handler' && row.errorCode === 'SQLITE_CONSTRAINT').length, 4);
+        f.bounded();
+
+        const accepted = await upload(csrf);
+        assert.deepEqual({ remaining, status: accepted.status, location: accepted.location }, {
+            remaining: [0, 0, 0, 0], status: 302, location: hero ? '/admin/hero-image' : '/admin/dashboard'
+        }, 'Every failed request must clean up and release its slot so the next valid upload can publish');
+        const receiptPath = hero ? '/admin/hero-image/operations/' : '/admin/media-operations/';
+        const receipt = await f.request(receiptPath + id);
+        assert.equal(receipt.status, 200);
+        assert.equal(JSON.parse(receipt.text).state, hero ? 'accepted' : 'published');
+        assert.deepEqual(await fs.readdir(temp), ['private.txt'], 'Only the unrelated fixture file remains');
+        f.bounded();
+    });
+}
+
+test('post-parse CSRF exception remains primary if owned directory cleanup fails', async t => {
+    const route = '/admin/dashboard/posts/create';
+    const verifierError = privateError(), forwarded = [];
+    let directory;
+    const f = await fixture(t, 'tta', {
+        decorateRequest(req) {
+            if (req.get('x-synthetic-csrf-fault') !== 'yes') return;
+            req.verifyCsrfToken = () => {
+                directory = path.dirname(req.files[0].path);
+                throw verifierError;
+            };
+        },
+        registerRoutes(app) {
+            app.use((error, req, res, next) => {
+                if (req.path === route) forwarded.push(error);
+                next(error);
+            });
+        }
+    });
+    const cleanupWarnings = [];
+    t.mock.method(console, 'warn', (record, message) => cleanupWarnings.push({ record, message }));
+    const nativeRmdir = fs.rmdir;
+    let refused = 0;
+    t.mock.method(fs, 'rmdir', async target => {
+        if (target !== directory) return nativeRmdir(target);
+        refused += 1;
+        throw Object.assign(new Error(privateText), { code: 'EACCES' });
+    });
+    await f.request('/__synthetic/csrf');
+    const upload = headers => {
+        const body = new FormData();
+        body.append('_csrf', 'invalid-token');
+        body.append('image', new Blob(['synthetic bytes'], { type: 'image/png' }), 'synthetic.png');
+        return f.request(route, { method: 'POST', body, headers });
+    };
+    for (let attempt = 0; attempt < 4; attempt++) {
+        const response = await upload({ 'x-synthetic-csrf-fault': 'yes' });
+        assert.equal(response.status, 500);
+        assert.equal(response.text, '500');
+    }
+    assert.equal(forwarded.length, 4);
+    assert.ok(forwarded.every(error => error === verifierError));
+    const next = await upload();
+    assert.deepEqual({ refused, status: next.status }, { refused: 4, status: 403 });
+    assert.equal(cleanupWarnings.length, 4);
+    assert.ok(cleanupWarnings.every(({ record, message }) => record.route === 'upload-cleanup'
+        && record.errorCode === 'EACCES' && message === 'Temporary upload retained'));
+    assert.doesNotMatch(JSON.stringify(cleanupWarnings), /SYNTHETIC_ERROR_/);
+    f.bounded();
+});
 
 test('FFG real admin upload receipts survive response failure and post deletion without leaking diagnostics', async t => {
     let failResponse = true;
@@ -682,6 +810,17 @@ test('production rejects missing or invalid ingress peers before creating upload
     }
 });
 
+test('nginx example access logs use fixed safe fields and omit raw request error logs', async () => {
+    const template = await fs.readFile(new URL('../../nginx/templates/canonical-host-redirects.example.conf', import.meta.url), 'utf8');
+    assert.match(template, /^log_format sites_safe '\$remote_addr \$status \$body_bytes_sent \$request_time';$/m);
+    const servers = template.split(/^server \{$/m).slice(1);
+    assert.equal(servers.length, 3);
+    for (const server of servers) {
+        assert.deepEqual(server.match(/^[ \t]+access_log .*;$/gm), ['    access_log /var/log/nginx/sites-access.log sites_safe;']);
+        assert.deepEqual(server.match(/^[ \t]+error_log .*;$/gm), ['    error_log /dev/null;']);
+    }
+});
+
 function registerIngressProbe(app) {
     app.get('/__synthetic/ingress', (req, res) => res.json({
         ip: req.ip, clientIp: req.clientIp, ips: req.ips, protocol: req.protocol, hostname: req.hostname
@@ -708,11 +847,42 @@ for (const site of ['ffg', 'tta']) {
                 assert.equal(result.headers.get('ratelimit-remaining'), String(9999 - index));
             }
         }
-        assert.ok(f.access.some(line => line.startsWith('192.0.2.22 - ')));
-        assert.ok(f.access.some(line => line.startsWith('2001:db8::22 - ')));
+        assert.ok(f.access.some(line => line.startsWith('192.0.2.22 GET application 200 ')));
+        assert.ok(f.access.some(line => line.startsWith('2001:db8::22 GET application 200 ')));
         const filtered = await f.request('/wp-admin', { headers: { 'x-forwarded-for': '::ffff:c000:216' } });
         assert.equal(filtered.status, 404);
-        assert.ok(f.access.includes('Sensitive file access attempt: /wp-admin from 192.0.2.22'));
+        assert.ok(f.access.some(line => line.includes('Sensitive file access attempt') && line.includes('192.0.2.22')));
+        f.bounded();
+    });
+
+    test(site + ': access records and persisted analytics omit private request details', async t => {
+        const f = await fixture(t, site);
+        const privateValue = 'SYNTHETIC_PRIVACY_VALUE';
+        const headers = {
+            referer: 'https://referrer.example.invalid/private/' + privateValue + '?token=' + privateValue,
+            authorization: 'Bearer ' + privateValue,
+            'user-agent': 'SyntheticBot ' + privateValue
+        };
+        assert.equal((await f.request('/search?q=' + privateValue, { headers })).status, 200);
+        assert.equal((await f.request('/search', { headers: {
+            ...headers, referer: 'https://user:' + privateValue + '@referrer.example.invalid/'
+        } })).status, 200);
+        assert.equal((await f.request('/uploads/temp/' + privateValue + '?key=' + privateValue, { headers })).status, 404);
+        assert.equal((await f.request('/admin/gallery-drafts/' + privateValue + '?token=' + privateValue, { headers })).status, 404);
+        assert.equal((await f.request('/post/' + privateValue, { headers })).status, 404);
+        assert.equal((await f.request('/.env/' + privateValue, { headers })).status, 404);
+        const rows = f.db.prepare('SELECT page_path, user_agent, referrer FROM page_views ORDER BY id').all();
+        assert.deepEqual(rows, [
+            { page_path: '/search', user_agent: null, referrer: 'https://referrer.example.invalid' },
+            { page_path: '/search', user_agent: null, referrer: null }
+        ]);
+        const visitors = f.db.prepare('SELECT session_id, visit_count FROM unique_visitors').all();
+        assert.equal(visitors.length, 1);
+        assert.match(visitors[0].session_id, /^sha256:[0-9a-f]{64}$/);
+        assert.equal(visitors[0].visit_count, 2);
+        assert.ok(f.access.some(line => line.includes('GET media 404')));
+        assert.ok(f.access.some(line => line.includes('GET /search 200')));
+        assert.equal(f.access.concat(f.diagnostics).join('\n').includes(privateValue), false);
         f.bounded();
     });
 

@@ -1,6 +1,7 @@
 import express from 'express';
 import multer from 'multer';
-import { isAuthenticated, isAdmin, createEditorialAdminRouter, cleanupOwnedUploads, logSafeError, asyncHandler } from '@ffg/blog-core';
+import { isAuthenticated, isAdmin, createEditorialAdminRouter, cleanupOwnedUploads,
+    verifyUploadCsrfToken, logSafeError, asyncHandler } from '@ffg/blog-core';
 import Analytics from '../models/analytics.js';
 import { galleryPlacement, safePreviewProse } from '../utils/bodyGalleryView.js';
 import {
@@ -14,12 +15,6 @@ import {
 } from '../utils/heroImageStore.js';
 
 const router = express.Router();
-
-// Top-level logger for all admin requests
-router.use((req, res, next) => {
-  console.log('ADMIN ROUTER REQUEST:', req.method, req.originalUrl);
-  next();
-});
 
 // Note: isAdmin middleware is imported from ../middleware/auth
 
@@ -347,6 +342,15 @@ router.get('/hero-image/operations/:id', isAdmin, asyncHandler(async (req, res) 
 // POST route for hero image upload
 router.post('/hero-image/upload', isAdmin, (req, res, next) => {
     req.app.locals.upload.single('heroImage')(req, res, err => asyncHandler(async () => {
+        if (err && res.destroyed) {
+            await cleanupOwnedUploads(req);
+            return;
+        }
+        if (err?.uploadStatus) {
+            await cleanupOwnedUploads(req);
+            logSafeError(err, { request: req, event: 'admin' });
+            return res.status(err.uploadStatus).json({ error: err.message });
+        }
         if (err instanceof multer.MulterError) {
             await cleanupOwnedUploads(req);
             logSafeError(err, { request: req, event: 'admin' });
@@ -367,7 +371,7 @@ router.post('/hero-image/upload', isAdmin, (req, res, next) => {
             return res.redirect('/admin/hero-image');
         }
 
-        if (!req.verifyCsrfToken(req.body?._csrf)) {
+        if (!await verifyUploadCsrfToken(req)) {
             await cleanupOwnedUploads(req);
             return res.status(403).json({ error: 'Invalid CSRF token' });
         }

@@ -1,4 +1,4 @@
-import { logSafeError } from '@ffg/blog-core';
+import { logSafeError, publicAnalyticsPath } from '@ffg/blog-core';
 import Analytics from '../models/analytics.js';
 
 // Track if analytics tables have been initialized
@@ -20,30 +20,13 @@ try {
         }
 }
 
-    // Skip tracking for static assets and admin routes
-    if (req.path.startsWith('/css') || 
-        req.path.startsWith('/js') || 
-        req.path.startsWith('/images') || 
-        req.path.startsWith('/uploads') ||
-        req.path.startsWith('/admin') ||
-        req.path === '/favicon.ico') {
-        return next();
-    }
-
-    // Record page view asynchronously (don't block the request)
-    setImmediate(() => {
+    const page = req.method === 'GET' && publicAnalyticsPath(req.path);
+    if (!page) return next();
+    res.once('finish', () => {
+        if (res.statusCode !== 200) return;
         try {
-            Analytics.recordPageView(
-                req.path,
-                req.get('User-Agent'),
-                req.clientIp,
-                req.get('Referrer')
-            );
-
-            // Record unique visitor if session exists
-            if (req.session && req.session.id) {
-                Analytics.recordUniqueVisitor(req.session.id);
-            }
+            Analytics.recordPageView(page, req.clientIp, req.get('Referrer'));
+            if (req.session?.id) Analytics.recordUniqueVisitor(req.session.id);
         } catch (error) {
             logSafeError(error, { request: req, event: 'analytics' });
             // Don't let analytics errors break the site

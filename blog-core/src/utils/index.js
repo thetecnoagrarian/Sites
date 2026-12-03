@@ -7,3 +7,4 @@ export * from './publicPublicationDisplay.js';
 export { default as logger } from './logger.js';
 export { logSafeError } from './error-diagnostics.js';
 export { asyncHandler } from './asyncHandler.js';
+export { analyticsVisitorKey, publicAnalyticsPath, referrerOrigin } from './analytics-privacy.js';

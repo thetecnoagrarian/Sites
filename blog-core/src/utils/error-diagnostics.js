@@ -8,6 +8,7 @@ const errorCodes = new Set(['SQLITE_BUSY', 'SQLITE_LOCKED', 'SQLITE_FULL', 'SQLI
     'SQLITE_CONSTRAINT', 'SQLITE_ERROR', 'MEDIA_REJECTED', 'MEDIA_OUTCOME_UNKNOWN',
     'PENDING_INPUT_TOO_LARGE', 'LIMIT_FILE_SIZE', 'LIMIT_FILE_COUNT', 'LIMIT_FIELD_KEY',
     'LIMIT_FIELD_VALUE', 'LIMIT_FIELD_COUNT', 'LIMIT_PART_COUNT', 'LIMIT_UNEXPECTED_FILE',
+    'LIMIT_REQUEST_SIZE', 'LIMIT_UPLOAD_CAPACITY',
     'EACCES', 'ENOENT', 'ENOSPC', 'ERR_HTTP_HEADERS_SENT', 'ERR_TRUSTED_INGRESS_PEERS']);
 const httpMethods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS']);
 
@@ -16,7 +17,7 @@ export function readDiagnosticProperty(value, key) {
     catch { return undefined; }
 }
 
-function errorRoute(req) {
+export function diagnosticRoute(req) {
     // Emit fixed route families, never paths, IDs or query strings from a request.
     const originalUrl = readDiagnosticProperty(req, 'originalUrl');
     const raw = typeof originalUrl === 'string' ? originalUrl : readDiagnosticProperty(req, 'url');
@@ -26,6 +27,12 @@ function errorRoute(req) {
     if (/^\/admin\/dashboard\/posts\/[1-9][0-9]*\/update$/.test(pathname)) return 'editorial-update';
     if (/^\/admin\/dashboard\/posts\/[1-9][0-9]*\/delete$/.test(pathname)) return 'editorial-delete';
     if (/^\/admin(?:\/|$)/.test(pathname)) return 'admin';
+    if (/^\/uploads(?:\/|$)/.test(pathname)) return 'media';
+    if (/^\/(?:css|js|images)(?:\/|$)/.test(pathname)) return 'asset';
+    if (/^\/post\//.test(pathname)) return 'post';
+    if (/^\/category\//.test(pathname)) return 'category';
+    if (pathname === '/login' || pathname === '/logout') return 'authentication';
+    if (pathname === '/' || pathname === '/about' || pathname === '/search' || pathname === '/health') return pathname;
     return 'application';
 }
 
@@ -40,6 +47,11 @@ const events = new Map([
     ['rate-limit-configuration', 'Trusted rate-limit configuration rejected']
 ]);
 
+export function diagnosticMethod(req) {
+    const method = readDiagnosticProperty(req, 'method');
+    return httpMethods.has(method) ? method : 'OTHER';
+}
+
 export function logSafeError(err, options = {}, log = logger) {
     const req = readDiagnosticProperty(options, 'request') ?? {};
     const requestedEvent = readDiagnosticProperty(options, 'event');
@@ -50,7 +62,6 @@ export function logSafeError(err, options = {}, log = logger) {
     const code = errorCodes.has(rawCode) ? rawCode
         : errorCodes.has(sqliteCode) ? sqliteCode : 'UNCLASSIFIED';
     const rawName = readDiagnosticProperty(err, 'name');
-    const method = readDiagnosticProperty(req, 'method');
     // Neither messages/stacks nor custom Error fields are safe diagnostic data.
     const record = Object.freeze({
         errorId: randomUUID(),
@@ -58,9 +69,9 @@ export function logSafeError(err, options = {}, log = logger) {
         errorCode: code,
         errorCategory: code.startsWith('LIMIT_') ? 'upload' : code.startsWith('SQLITE_') ? 'database'
             : code.startsWith('MEDIA_') || code === 'PENDING_INPUT_TOO_LARGE' ? 'media' : 'application',
-        method: httpMethods.has(method) ? method : 'OTHER',
+        method: diagnosticMethod(req),
         route: ['post-model', 'media-processing', 'hero', 'analytics', 'upload-cleanup', 'startup', 'rate-limit-configuration'].includes(event)
-            ? event : errorRoute(req)
+            ? event : diagnosticRoute(req)
     });
     try { log.error(record, events.get(event)); }
     catch {
