@@ -651,7 +651,8 @@ DIAGNOSTIC_ROWS = 32
 DIAGNOSTIC_BYTES = 16384
 LIFETIME_FAILURE_BYTES = 4096
 LIFETIME_CENSUS_FAILURES = {2: "incomplete-procfs", 3: "unstable-descriptor-census"}
-OWNER_STAGES = {"hero-redirect", "after-removal"}
+LIVE_OWNER_STAGES = {"hero-redirect", "hero-receipt"}
+OWNER_STAGES = LIVE_OWNER_STAGES | {"after-removal"}
 OWNER_LIMIT = 5
 OWNER_ROLES = {"ffg", "scanner-supervisor", "docker", "runner-host", "unknown"}
 DOCKER_GROUPS = ("/system.slice/docker.service", "/system.slice/containerd.service")
@@ -753,7 +754,7 @@ def owner_evidence(request, salt, deadline):
         pass
 
     groups = [(path, "docker", None) for path in DOCKER_GROUPS]
-    if request["request"]["stage"] == "hero-redirect":
+    if request["request"]["stage"] in LIVE_OWNER_STAGES:
         try:
             app, _ = owner_process(request["pid"])
             path = owner_group(PROC / str(app[0]))
@@ -1874,8 +1875,8 @@ def milestone_self_test(gallery):
     assert json.loads(writer.call_args.args[1])["stage"] == "article-receipt"
 
 
-def publication_cleanup_precedence_self_test(root, gallery):
-    state_file = root / "publication-cleanup-state.json"
+def publication_cleanup_precedence_self_test(root, gallery, failed_stage, reason):
+    state_file = root / f"publication-cleanup-{failed_stage}.json"
     lifetime_command("init", state_file, argument="321")
     state = json.loads(state_file.read_text()) | {"application": "a" * 32}
     markers = [{"run": state["run"], "seq": seq, "stage": stage, "nonce": f"{seq:032x}"}
@@ -1894,8 +1895,8 @@ def publication_cleanup_precedence_self_test(root, gallery):
             binding = request["request"]
             stage = binding["stage"]
             sampled.append(stage)
-            if census_failed and stage == "hero-redirect":
-                raise DiagnosticError("observation-timeout")
+            if census_failed and stage == failed_stage:
+                raise DiagnosticError(reason)
             now = clock_ns()
             return json.dumps({"request": binding, "start": now, "end": now, "application": request["application"],
                                "total": 0, "omitted": 0, "rows": []}).encode("ascii")
@@ -1929,7 +1930,7 @@ def publication_cleanup_precedence_self_test(root, gallery):
             assert child_input.closed and child_output.closed
             if census_failed:
                 kill.assert_called_once_with(child.pid, signal.SIGKILL)
-                assert sampled == list(MILESTONES[:2])
+                assert sampled == list(MILESTONES[:MILESTONES.index(failed_stage) + 1])
             else:
                 kill.assert_not_called()
                 assert sampled == list(MILESTONES)
@@ -1939,7 +1940,7 @@ def publication_cleanup_precedence_self_test(root, gallery):
                     secondary = "secondary cleanup failure: " if census_failed else ""
                     expected.append(f"FFG lifetime observation failed: {secondary}diagnostic-child-cleanup-timeout")
                 if census_failed:
-                    expected.append("FFG lifetime observation failed: hero-redirect: observation-timeout")
+                    expected.append(f"FFG lifetime observation failed: {failed_stage}: {reason}")
                 stderr.seek(0)
                 assert stderr.read().decode("ascii").splitlines() == expected
 
@@ -2745,7 +2746,7 @@ def owner_attribution_self_test(root):
     docker = DOCKER_GROUPS[0]
     salt = bytes(32)
     request = {"attribution": [32, 32, 31], "pid": 50, "application": opaque_id(salt, 50, 50),
-               "request": {"stage": "hero-redirect"}}
+               "request": {"stage": "hero-receipt"}}
 
     def process(pid, parent, group="/other", *, started=None):
         directory = proc / str(pid)
@@ -2768,6 +2769,7 @@ def owner_attribution_self_test(root):
     with patch.dict(namespace, PROC=proc, CGROUP_ROOT=groups, clock=lambda: 1), patch.object(os, "getpid", return_value=33):
         before = owner_evidence(request, salt, 2)
         unchanged = owner_evidence(request, salt, 2)
+        redirect = owner_evidence(request | {"request": {"stage": "hero-redirect"}}, salt, 2)
         process(51, 0)
         process(32, 30, started=320)
         (proc / "60" / "stat").unlink()
@@ -2776,7 +2778,7 @@ def owner_attribution_self_test(root):
     roles = {pid: next(iter(proof))[0] for (pid, _), proof in before.items()}
     assert roles == {30: "runner-host", 31: "runner-host", 32: "scanner-supervisor", 33: "scanner-supervisor",
                      50: "ffg", 51: "ffg", 60: "docker"}
-    assert before == unchanged
+    assert before == unchanged == redirect
     assert not ({(30, 30), (31, 31), (32, 32), (51, 51), (60, 60)} & changed.keys())
     assert (33, 33) in changed and (50, 50) not in removed
 
@@ -2827,18 +2829,26 @@ def owner_attribution_self_test(root):
     owner_report([many], {0: dict(reversed(tuple(owners.items())))}, proof, proof, salt)
     assert many["owners"] == capped
 
-    unstable = task_owner_continuity_self_test(proc, before, salt)
+    interruptions = task_owner_continuity_self_test(proc, before, salt)
 
-    binding = observation_request("b" * 32, "hero-redirect", clock() + 5)
+    binding = observation_request("b" * 32, "hero-receipt", clock() + 5)
     payload = request | {"request": binding, "salt": salt.hex(), "gallery": []}
     incomplete = CensusIncomplete("/private-path")
-    for sequence, status in (([first, second, unstable, first], 3), ([first, second, incomplete], 2),
-                             ([first, second, second], None)):
+    mixed = [({}, {pid: (pid, True, {str(i): (i, (slot,)) for i in range(12 if pid == 51 else 1)}, {})
+                   for pid in (31, 33, 51, 60, 61, 70)}) for slot in ("3", "4")]
+    mixed_totals = {"ffg": [1, 12], "docker": [1, 1], "runner-host": [1, 1], "scanner-supervisor": [1, 1],
+                    "unknown": [2, 2]}
+    for sequence, status, totals in (
+            ([first, first], None, None), ([*mixed, mixed[-1]], None, mixed_totals),
+            ([first, second, interruptions["gone"], first], 3, {"ffg": [1, 12]}),
+            ([first, second, interruptions["live"], first], 3, {"ffg": [1, 12]}),
+            ([first, second, incomplete], 2, {"ffg": [1, 12]}),
+            ([first, second, incomplete], 2, None)):
         for enabled in (False, True):
             probe = Mock(return_value=before)
             sweep = Mock(side_effect=sequence)
             body = payload if enabled else {key: value for key, value in payload.items() if key != "attribution"}
-            capture = Mock(wraps=owner_report, side_effect=ValueError("/private-path") if status == 2 else None)
+            capture = Mock(wraps=owner_report, side_effect=ValueError("/private-path") if status == 2 and not totals else None)
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, \
                     patch.dict(namespace, require_host_procfs=lambda: None, diagnostic_sweep=sweep, owner_evidence=probe,
                                owner_report=capture,
@@ -2848,20 +2858,39 @@ def owner_attribution_self_test(root):
                     patch.object(sys, "argv", ["fixture", "lifetime-scan", str(root)]):
                 observed = main()
                 assert (observed, sweep.call_count) == (status, len(sequence)), (status, enabled, observed, sweep.call_count)
-                assert probe.call_count == (2 if enabled else 0)
+                expected_probes = 1 + (len(sequence) > 2) if enabled else 0
+                assert probe.call_count == expected_probes
                 stdout.seek(0)
                 assert bool(stdout.read()) == (status is None)
                 stderr.seek(0)
                 raw = stderr.read()
-                assert b"/private-path" not in raw
+                assert not any(value in raw for value in (b"/private-path", b"same private name", ffg.encode()))
                 if enabled or status is not None:
                     report = json.loads(raw)
+                    expected_reason = LIFETIME_CENSUS_FAILURES.get(status, "stable-descriptor-census")
+                    assert report["failure"] == expected_reason
                     assert valid_lifetime_failure_attempts(report["attempts"], report["failure"])
-                    assert ("owners" in report["attempts"][1]) == (enabled and status != 2)
+                    attempts = report["attempts"]
+                    if len(sequence) == 2:
+                        assert attempts == [{"baseline": True}, {"matched": True, "phase": "between-sweeps"}]
+                    assert ("owners" in attempts[1]) == (enabled and totals is not None)
+                    if enabled and totals:
+                        reported = attempts[1]["owners"]
+                        assert reported["role_totals"] == totals
+                        assert len(reported["rows"]) == (5 if totals == mixed_totals else 1)
+                        assert reported["omitted"] == (1 if totals == mixed_totals else 0)
+                    if status == 3:
+                        assert "interrupted" in attempts[2] and attempts[3] == {"baseline": True}
+                        if enabled:
+                            missing = sequence[2] is interruptions["gone"]
+                            expected = [None, "unknown", 1] if missing else [token, "ffg", 1]
+                            assert attempts[2]["owners"]["rows"] == [expected]
+                    if status == 2:
+                        assert attempts[-1]["incomplete"] and "owners" not in attempts[-1]
                     stderr.seek(0)
                     assert read_lifetime_failure(stderr.fileno(), binding, report["failure"], clock() + 1,
-                                                 attribution=enabled) == report["attempts"]
-                    if enabled and status != 2:
+                                                 attribution=enabled) == attempts
+                    if enabled and totals:
                         stderr.seek(0)
                         assert read_lifetime_failure(stderr.fileno(), binding, report["failure"], clock() + 1) is None
                         stderr.seek(0)
@@ -2882,6 +2911,7 @@ def task_owner_continuity_self_test(proc, evidence, salt):
     (directory / "12").symlink_to(target)
     state = TaskState(b"S", 1, 52)
     original_iterdir = Path.iterdir
+    interruptions = {}
     for case, final in (("gone", None), ("unverified", CensusIncomplete("private task")), ("live", state)):
         second = FileNotFoundError() if case == "gone" else iter(())
         listings = Mock(side_effect=[original_iterdir(directory), second])
@@ -2901,14 +2931,14 @@ def task_owner_continuity_self_test(proc, evidence, salt):
                 attempt = {"interrupted": ["descriptor-table"], "phase": "within-sweep", "counts": {"descriptor-table": 1}}
                 owner_report([attempt], {0: {error.owner or (0, None): 1}}, evidence, evidence, salt)
                 assert attempt["owners"]["rows"][0][1] == ("ffg" if owner else "unknown")
-                if owner:
-                    return error
+                interruptions[case] = error
             else:
                 raise AssertionError("changing slots were accepted")
+    return interruptions
 
 
-def stable_attribution_transport_self_test(root):
-    state_file = root / "attribution-state.json"
+def stable_attribution_transport_self_test(root, stage):
+    state_file = root / f"attribution-state-{stage}.json"
     lifetime_command("init", state_file, argument="321")
     state = json.loads(state_file.read_text()) | {"application": "a" * 32}
     child_code = """
@@ -2946,9 +2976,9 @@ sys.exit(3 if case == "nonzero" else 0)
                 patch.object(subprocess, "Popen", side_effect=scan_child), \
                 patch.dict(os.environ, RECOVERY_ATTRIBUTION_SHELL="321"), \
                 patch.object(sys, "stdout", stdout), patch.object(sys, "stderr", stderr):
-            observe = lambda: lifetime_command("sample", state_file, root, "hero-redirect")
+            observe = lambda: lifetime_command("sample", state_file, root, stage)
             if error:
-                rejected_diagnostic(observe, f"hero-redirect: {error}")
+                rejected_diagnostic(observe, f"{stage}: {error}")
                 stdout.seek(0)
                 assert not stdout.read()
                 stderr.seek(0)
@@ -2957,7 +2987,35 @@ sys.exit(3 if case == "nonzero" else 0)
                 observe()
                 stderr.seek(0)
                 report = json.load(stderr)
-                assert report["result"] == "stable-descriptor-census" and report["attempts"][-1]["matched"]
+                assert report["stage"] == stage and report["result"] == "stable-descriptor-census"
+                assert report["attempts"][-1]["matched"]
+
+
+def owner_stage_selection_self_test(root):
+    state_file = root / "owner-stage-state.json"
+    lifetime_command("init", state_file, argument="321")
+    state = json.loads(state_file.read_text()) | {"application": "a" * 32}
+    expected_stages = {"hero-redirect", "hero-receipt", "after-removal"}
+
+    def scan(_volume, request, _deadline, **options):
+        request = json.loads(request)
+        binding = request["request"]
+        assert binding["stage"] == stage
+        assert ("attribution" in request) == ("stable_report" in options) == enabled, (stage, enabled)
+        now = clock_ns()
+        application = None if stage in STOP_STAGES else state["application"]
+        return json.dumps({"request": binding, "start": now, "end": now, "total": 0, "omitted": 0,
+                           "rows": [], "application": application}).encode("ascii")
+
+    for shell in ("", "321"):
+        for stage in STAGES:
+            enabled = bool(shell) and stage in expected_stages
+            state_file.write_text(json.dumps(state))
+            with tempfile.TemporaryFile() as stdout, patch.object(sys, "stdout", stdout), \
+                    patch.dict(os.environ, RECOVERY_ATTRIBUTION_SHELL=shell), \
+                    patch.dict(lifetime_command.__globals__, run_lifetime_scan=Mock(side_effect=scan)) as bindings:
+                lifetime_command("sample", state_file, root, stage)
+                bindings["run_lifetime_scan"].assert_called_once()
 
 
 def lifetime_self_test():
@@ -3072,9 +3130,11 @@ def lifetime_self_test():
         transport_self_test(volume)
         lifetime_failure_census_self_test(volume)
         lifetime_failure_transport_self_test(volume)
+        owner_stage_selection_self_test(volume)
         owner_attribution_self_test(volume / "owners")
-        stable_attribution_transport_self_test(volume)
-        publication_cleanup_precedence_self_test(volume, gallery)
+        for stage, reason in (("hero-redirect", "observation-timeout"), ("hero-receipt", "unstable-descriptor-census")):
+            stable_attribution_transport_self_test(volume, stage)
+            publication_cleanup_precedence_self_test(volume, gallery, stage, reason)
 
     census_policy_self_test()
     print("Portable lifetime controls passed: milestone binding and deadlines, descriptor races and identity, "
