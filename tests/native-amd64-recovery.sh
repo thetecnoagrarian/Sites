@@ -469,6 +469,8 @@ publish_observed_ffg() {
 }
 
 lifetime_shell_self_test() (
+    # Exercise lifetime sampling even when the caller selected functional recovery.
+    local functional_recovery=no
     local mock_mount= mock_holders='[]' mock_removed=no mock_id result status=0 real_watchdog
     local mock_writer_status mode=ordinary
     if [[ "${attribution_replay:-no}" == yes ]]; then mode=attribution; fi

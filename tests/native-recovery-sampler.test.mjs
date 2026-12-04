@@ -4,6 +4,7 @@ import { lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, wr
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 
 const harness = readFileSync(new URL('./native-amd64-recovery.sh', import.meta.url), 'utf8');
 
@@ -332,6 +333,26 @@ test('FFG attribution restores a fresh volume and exits before the candidate che
 const suiteSelection = harness.match(/^attribution_replay=no\n[\s\S]+?(?=^for source in )/m)?.[0];
 const recoveryPhases = harness.match(/^for site in "\$\{sites\[@\]\}"; do\n    old=.*\n    new=.*\n([\s\S]+)/m)?.[1];
 const functionalCandidate = 'caf607095dfa665fee61a375f3e1771937f825bd';
+
+test('the lifetime self-test isolates the selected functional recovery mode', () => {
+  const entryPoint = harness.indexOf('\nif [[ "${1:-}" == --database-self-test ]]; then');
+  assert.ok(entryPoint > 0 && suiteSelection);
+  const script = [
+    harness.slice(0, entryPoint),
+    'RECOVERY_SUITE=functional-recovery',
+    'GITHUB_REF=refs/heads/dev/phase2-media-infrastructure-wip',
+    `candidate_sha=${functionalCandidate}`,
+    suiteSelection,
+    '[[ "$functional_recovery" == yes ]]',
+    'lifetime_shell_self_test',
+    '[[ "$functional_recovery" == yes ]]',
+  ].join('\n');
+  const harnessPath = fileURLToPath(new URL('./native-amd64-recovery.sh', import.meta.url));
+  const result = spawnSync('bash', ['-c', script, harnessPath], { encoding: 'utf8', timeout: 10000 });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(result.stdout, /Lifetime shell controls passed \(ordinary\)/);
+});
 
 function runRecoveryPhases(suite, fault, status, overrides = '') {
   const shellOptions = harness.match(/^set -euo pipefail$/m)?.[0];
