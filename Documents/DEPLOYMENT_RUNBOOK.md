@@ -181,6 +181,15 @@ peer and ingress checks remain part of the separately authorized rollout.
 
 The workflow does not use production Compose, production secrets, production data, deployment permissions, or a deployment step. A passing result is technical evidence that the selected commit cleared the native AMD64 deployment-candidate gate. It does not authorize or perform production deployment; owner approval and the normal deployment workflow remain separately required.
 
+For gallery candidate `caf607095dfa665fee61a375f3e1771937f825bd`, the owner
+approved the separate `functional-recovery` qualification, which is pending
+native execution. It retains exact writer admission and stopped-site closure,
+backup, and restoration gates while deferring FFG lifetime observations. See the
+[qualification scope and run history](BACKUP_SYSTEM_GUIDE.md#functional-recovery-qualification-for-the-gallery-candidate).
+Production still requires a compatible Case A rollback image and separately
+authorized verification of live ingress, writer exclusion, a coherent recovery
+point, migration readiness, and disk and inode headroom.
+
 ### Node 24 Production Migration Closure
 
 Verified on 2026-08-24:

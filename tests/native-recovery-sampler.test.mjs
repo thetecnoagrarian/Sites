@@ -329,6 +329,168 @@ test('FFG attribution restores a fresh volume and exits before the candidate che
   }
 });
 
+const suiteSelection = harness.match(/^attribution_replay=no\n[\s\S]+?(?=^for source in )/m)?.[0];
+const recoveryPhases = harness.match(/^for site in "\$\{sites\[@\]\}"; do\n    old=.*\n    new=.*\n([\s\S]+)/m)?.[1];
+const functionalCandidate = 'caf607095dfa665fee61a375f3e1771937f825bd';
+
+function runRecoveryPhases(suite, fault, status, overrides = '') {
+  const shellOptions = harness.match(/^set -euo pipefail$/m)?.[0];
+  assert.ok(shellOptions && suiteSelection && recoveryPhases);
+  const stubs = String.raw`
+    GITHUB_STEP_SUMMARY=$scratch/step-summary
+    GITHUB_REF=refs/heads/dev/phase2-media-infrastructure-wip
+    tag=synthetic label=synthetic
+    candidate_sha=$1
+    GITHUB_SHA=harness
+    mock_removed=no
+    mock_id=$(printf '%064d' 1)
+    old=historical-image new=candidate-image
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    timeout() { shift 3; "$@"; }
+    # The native job uses GNU cmp, which defaults its second input to stdin.
+    cmp() { if [[ "$#" == 1 ]]; then command cmp "$1" -; else command cmp "$@"; fi; }
+    watchdog_notice() { local destination=$1; shift; printf "$@" >&"$destination"; }
+    record_usage() { :; }
+    usage_report() { :; }
+    new_volume() { :; }
+    data_mount() { printf 'synthetic-mount'; }
+    start_app() { mock_removed=no; printf 'startup %s %s\n' "$4" "$5"; }
+    stop_app() { printf 'ordinary stop %s\n' "$1"; }
+    publish_observed_ffg() { printf 'observed publication %s\n' "$site"; }
+    lifetime() { printf 'lifetime %s %s\n' "$site" "$2"; }
+    checkpoint() {
+      printf 'checkpoint %s %s\n' "$1" "$4"
+      case "$4" in
+        active) [[ "$fault" == active-checkpoint ]] && return 0; return 1 ;;
+        post) [[ "$fault" != backup ]] || return 47 ;;
+      esac
+    }
+    restore() {
+      printf 'restore %s %s %s\n' "$1" "$3" "$4"
+      [[ "$fault" != restore || "$3" != post ]] || return 47
+    }
+    verify_backup() { :; }
+    job() {
+      case "$4" in
+        migrate) [[ "$fault" != integrity ]] || return 47 ;;
+        fingerprint) printf 'synthetic fingerprint %s\n' "$5" ;;
+      esac
+    }
+    docker() {
+      case "$1" in
+        inspect)
+          case "$3" in
+            '{{.Id}} {{.State.Running}} {{.State.Pid}}') printf '%s true 321\n' "$mock_id" ;;
+            '{{.Id}} {{.HostConfig.RestartPolicy.Name}}')
+              if [[ "$fault" == restart ]]; then printf '%s always\n' "$mock_id"
+              else printf '%s no\n' "$mock_id"; fi ;;
+            '{{.State.Running}} {{.State.Pid}} {{.HostConfig.RestartPolicy.Name}}') printf 'false 0 no\n' ;;
+            *) return 97 ;;
+          esac ;;
+        run|stop) : ;;
+        rm) mock_removed=yes ;;
+        ps)
+          if [[ "$2" == -q && "$fault" == mount ]]; then printf 'unexpected mount\n'; fi
+          if [[ "$2" == -aq && "$mock_removed" == no ]]; then printf '%s\n' "$mock_id"; fi ;;
+        exec)
+          printf 'HTTP fixture %s %s\n' "$site" "$5"
+          [[ "$#" -le 6 ]] || return 96
+          [[ "$fault" != publication || "$5" != publish ]] || return 47
+          [[ "$fault" != http || "$5" != http-post ]] || return 47 ;;
+        *) return 97 ;;
+      esac
+    }
+    sudo() {
+      [[ "$1" == -n && "$*" == *' census /synthetic-volume' ]] || return 97
+      if [[ "$fault" == incomplete-closure && "$mock_removed" == yes ]]; then return 2; fi
+      if [[ "$fault" == surviving-handle ]]; then printf '[[321, 0]]\n'; else printf '[]\n'; fi
+    }
+    census() {
+      [[ "$2" == writer-census ]] || return 97
+      case "$fault" in
+        extra-upload-handles) printf '[[321, 0], [321, 0], [321, 2]]\n' ;;
+        incomplete-writer) printf 'incomplete-process-enumeration\n' >&2; return 2 ;;
+        *) printf '[[321, 2]]\n' ;;
+      esac
+    }
+    python3() { [[ "$2" == archive-truncation ]]; }
+    trap finish EXIT
+  `;
+  return runCase([
+    shellOptions, 'set -- ' + functionalCandidate, 'RECOVERY_SUITE=' + suite, 'fault=' + fault,
+    ...['one_writer', 'observe_shutdown', 'stop_observed_app'].map(shellFunction),
+    stubs, overrides, suiteSelection, 'for site in "${sites[@]}"; do', recoveryPhases
+  ].join('\n'), status);
+}
+
+test('functional recovery selects both sites and uses canonical writer and closure checks without lifetime sampling', () => {
+  const result = runRecoveryPhases('functional-recovery', 'none', 0);
+  for (const site of ['ffg', 'tta']) {
+    assert.match(result.stdout, new RegExp('HTTP fixture ' + site + ' publish[\\s\\S]*?' +
+      'stage=post-publication[\\s\\S]*?checkpoint ' + site + ' active[\\s\\S]*?' +
+      site.toUpperCase() + ' shutdown safety passed: after-stop[\\s\\S]*?' +
+      site.toUpperCase() + ' shutdown safety passed: after-removal[\\s\\S]*?checkpoint ' + site + ' post[\\s\\S]*?' +
+      'restore ' + site + ' pre synthetic-' + site + '-rollback[\\s\\S]*?' +
+      'restore ' + site + ' post synthetic-' + site + '-restored[\\s\\S]*?HTTP fixture ' + site + ' http-post'));
+  }
+  assert.match(result.stdout, /scoped cleanup/);
+  assert.doesNotMatch(result.stdout, /observed publication|^lifetime /m);
+  assert.doesNotMatch(result.summary.toString(), /FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/);
+
+  const full = runRecoveryPhases('recovery', 'none', 0);
+  assert.match(full.stdout, /observed publication ffg[\s\S]*lifetime FFG sample:after-stop[\s\S]*lifetime FFG sample:after-removal/);
+  assert.match(full.stdout, /HTTP fixture tta publish/);
+  assert.doesNotMatch(full.stdout, /HTTP fixture ffg publish|lifetime TTA/);
+});
+
+test('functional recovery rejects an unapproved target or ref before recovery operations', () => {
+  for (const override of ['candidate_sha=unapproved', 'GITHUB_REF=refs/heads/main']) {
+    const result = runRecoveryPhases('functional-recovery', 'none', 1, override);
+    assert.match(result.stderr, /requires the approved gallery candidate and development ref/);
+    assert.doesNotMatch(result.stdout, /startup|checkpoint|HTTP fixture/);
+  }
+});
+
+test('functional recovery fails closed on writer, closure, artifact, integrity, HTTP and cleanup failures', () => {
+  for (const [fault, status, evidence] of [
+    ['extra-upload-handles', 1, /unexpected-normalized-census/],
+    ['incomplete-writer', 1, /census-classification=incomplete-process-enumeration/],
+    ['active-checkpoint', 1, /checkpoint proceeded with an admitted publication writer/],
+    ['restart', 1, /restart-policy-or-container-identity/],
+    ['mount', 1, /running-volume-mount/],
+    ['surviving-handle', 1, /surviving-publication-descriptors/],
+    ['incomplete-closure', 1, /after-removal canonical-census-unavailable/],
+    ['backup', 47, /checkpoint ffg post/],
+    ['restore', 47, /restore ffg post/],
+    ['integrity', 47, /restore ffg pre synthetic-ffg-migrated/],
+    ['publication', 47, /HTTP fixture ffg publish/],
+    ['http', 47, /HTTP fixture ffg http-post/],
+  ]) {
+    const result = runRecoveryPhases('functional-recovery', fault, status);
+    assert.match(result.stdout + result.stderr, evidence, fault);
+    assert.match(result.stdout, /scoped cleanup/, fault);
+    assert.doesNotMatch(result.stdout + result.stderr, /startup tta|FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/, fault);
+  }
+  const failedCleanup = runRecoveryPhases('functional-recovery', 'none', 1, 'cleanup_status=1');
+  assert.match(failedCleanup.stdout, /HTTP fixture tta http-post/);
+  assert.match(failedCleanup.stderr, /cleanup failed independently/);
+  const failedBoth = runRecoveryPhases('functional-recovery', 'http', 47, 'cleanup_status=1');
+  assert.match(failedBoth.stderr, /cleanup failed independently/);
+});
+
+test('functional result marker requires the selected rehearsal and its always-run resource cleanup to succeed', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/native-amd64-validation.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /^\s+- functional-recovery$/m);
+  const job = workflow.match(/^  rehearse-recovery:\n[\s\S]+?(?=^  census-provenance-fault:)/m)?.[0];
+  assert.ok(job);
+  assert.match(job, /inputs\.suite == 'recovery' \|\| inputs\.suite == 'functional-recovery' \|\| inputs\.suite == 'ffg-census-attribution'/);
+  assert.match(job, /RECOVERY_SUITE: \$\{\{ inputs\.suite \}\}/);
+  assert.match(job, /id: rehearsal_cleanup\n\s+if: \$\{\{ always\(\) && hashFiles\(/);
+  assert.match(job, /--cleanup\n\n\s+- name: Record functional recovery qualification\n\s+if: \$\{\{ success\(\) && inputs\.suite == 'functional-recovery' && steps\.rehearsal\.outcome == 'success' && steps\.rehearsal_cleanup\.outcome == 'success' \}\}[\s\S]*FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/);
+  assert.equal(workflow.match(/FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/g)?.length, 1);
+  assert.doesNotMatch(harness, /FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/);
+});
+
 test('resource metrics run inside one bounded foreground command and complete before census', () => {
   const reader = shellFunction('read_usage');
   assert.match(reader, /sudo -n timeout --foreground -k 1s 5s python3 -c/);

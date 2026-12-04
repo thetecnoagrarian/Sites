@@ -368,53 +368,55 @@ stop_owned_job() {
 }
 
 observe_shutdown() {
-    local volume=$1 directory=$2 stage=$3 mounted holders status=0
+    local volume=$1 directory=$2 stage=$3 site=${4:-FFG} mounted holders status=0
     if ! mounted=$(timeout -k 1s 10s docker ps -q --no-trunc --filter "volume=$volume" 2>/dev/null); then
-        watchdog_notice 2 'FFG shutdown safety failed: %s mount-check-unavailable\n' "$stage"
+        watchdog_notice 2 '%s shutdown safety failed: %s mount-check-unavailable\n' "$site" "$stage"
         status=1
     elif [[ -n "$mounted" ]]; then
-        watchdog_notice 2 'FFG shutdown safety failed: %s running-volume-mount\n' "$stage"
+        watchdog_notice 2 '%s shutdown safety failed: %s running-volume-mount\n' "$site" "$stage"
         status=1
     fi
-    # Sample even after a mount failure to report the descriptor result separately.
-    lifetime "$directory" "sample:$stage" || status=1
+    # Both paths require the complete canonical census below.
+    if [[ "${functional_recovery:-no}" != yes ]]; then
+        lifetime "$directory" "sample:$stage" || status=1
+    fi
     if ! holders=$(timeout -k 1s 12s sudo -n timeout -k 1s 10s python3 "$host_check" census "$directory" 2>/dev/null); then
-        watchdog_notice 2 'FFG shutdown safety failed: %s canonical-census-unavailable\n' "$stage"
+        watchdog_notice 2 '%s shutdown safety failed: %s canonical-census-unavailable\n' "$site" "$stage"
         status=1
     elif [[ "$holders" != '[]' ]]; then
-        watchdog_notice 2 'FFG shutdown safety failed: %s surviving-publication-descriptors\n' "$stage"
+        watchdog_notice 2 '%s shutdown safety failed: %s surviving-publication-descriptors\n' "$site" "$stage"
         status=1
     fi
     if [[ "$status" == 0 ]]; then
-        watchdog_notice 1 'FFG shutdown safety passed: %s no running mounts and zero publication descriptors\n' "$stage"
+        watchdog_notice 1 '%s shutdown safety passed: %s no running mounts and zero publication descriptors\n' "$site" "$stage"
     fi
     return "$status"
 }
 
 stop_observed_app() {
-    local container=$1 volume=$2 directory=$3 id removed status=0
+    local container=$1 volume=$2 directory=$3 site=${4:-FFG} id removed status=0
     local format='{{.State.Running}} {{.State.Pid}} {{.HostConfig.RestartPolicy.Name}}'
     if [[ -n "${observed_removal_id:-}" ]]; then
         # A signal can arrive after rm but before the final descriptor census.
         id=$observed_removal_id
         if ! removed=$(timeout -k 1s 10s docker ps -aq --no-trunc --filter "id=$id" 2>/dev/null); then
-            watchdog_notice 2 'FFG shutdown safety failed: application-removal-unverified\n'
+            watchdog_notice 2 '%s shutdown safety failed: application-removal-unverified\n' "$site"
             return 1
         fi
     else
         if ! id=$(timeout -k 1s 10s docker inspect --format '{{.Id}} {{.HostConfig.RestartPolicy.Name}}' "$container" 2>/dev/null) ||
             [[ ! "$id" =~ ^[0-9a-f]{64}\ no$ ]]; then
-            watchdog_notice 2 'FFG shutdown safety failed: restart-policy-or-container-identity\n'
+            watchdog_notice 2 '%s shutdown safety failed: restart-policy-or-container-identity\n' "$site"
             return 1
         fi
         id=${id% no}
         if ! timeout -k 1s 20s docker stop -t 10 "$id" >/dev/null 2>&1 ||
             [[ "$(timeout -k 1s 10s docker inspect --format "$format" "$id" 2>/dev/null)" != 'false 0 no' ]]; then
-            watchdog_notice 2 'FFG shutdown safety failed: application-did-not-stop\n'
+            watchdog_notice 2 '%s shutdown safety failed: application-did-not-stop\n' "$site"
             return 1
         fi
-        watchdog_notice 1 'FFG application stopped with restart disabled and PID zero\n'
-        observe_shutdown "$volume" "$directory" after-stop || status=1
+        watchdog_notice 1 '%s application stopped with restart disabled and PID zero\n' "$site"
+        observe_shutdown "$volume" "$directory" after-stop "$site" || status=1
         observed_removal_id=$id
         removed=$id
     fi
@@ -423,11 +425,11 @@ stop_observed_app() {
         ! removed=$(timeout -k 1s 10s docker ps -aq --no-trunc --filter "id=$id" 2>/dev/null) ||
         [[ -n "$removed" ]]
     }; then
-        watchdog_notice 2 'FFG shutdown safety failed: application-removal-unverified\n'
+        watchdog_notice 2 '%s shutdown safety failed: application-removal-unverified\n' "$site"
         return 1
     fi
-    watchdog_notice 1 'FFG application removal verified\n'
-    observe_shutdown "$volume" "$directory" after-removal || status=1
+    watchdog_notice 1 '%s application removal verified\n' "$site"
+    observe_shutdown "$volume" "$directory" after-removal "$site" || status=1
     observed_container= observed_removal_id=
     return "$status"
 }
@@ -745,15 +747,26 @@ historical=$(cd -- "$2" && pwd -P)
 [[ "$(git -C "$candidate" rev-parse --verify 'HEAD^{commit}')" == "$candidate_sha" ]] || fail "candidate SHA mismatch"
 [[ "$(git -C "$historical" rev-parse --verify 'HEAD^{commit}')" == "$historical_sha" ]] || fail "historical SHA mismatch"
 attribution_replay=no
+functional_recovery=no
 sites=(ffg tta)
 unset RECOVERY_ATTRIBUTION_SHELL
-if [[ "${RECOVERY_SUITE:-}" == ffg-census-attribution ]]; then
-    [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
-       "$candidate_sha" == "$GITHUB_SHA" ]] || fail "attribution requires the exact development revision"
-    attribution_replay=yes
-    sites=(ffg)
-    export RECOVERY_ATTRIBUTION_SHELL=$BASHPID
-fi
+case "${RECOVERY_SUITE:-recovery}" in
+    recovery) ;;
+    functional-recovery)
+        [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
+           "$candidate_sha" == caf607095dfa665fee61a375f3e1771937f825bd ]] ||
+            fail "functional recovery requires the approved gallery candidate and development ref"
+        functional_recovery=yes
+        ;;
+    ffg-census-attribution)
+        [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
+           "$candidate_sha" == "$GITHUB_SHA" ]] || fail "attribution requires the exact development revision"
+        attribution_replay=yes
+        sites=(ffg)
+        export RECOVERY_ATTRIBUTION_SHELL=$BASHPID
+        ;;
+    *) fail "unknown recovery suite" ;;
+esac
 for source in "$candidate" "$historical"; do
     [[ "$(git -C "$source" rev-parse --show-toplevel)" == "$source" ]] || fail "build context must be a checkout root"
     source_status=$(git -C "$source" status --porcelain --untracked-files=all) || fail "cannot inspect build context"
@@ -974,6 +987,10 @@ RECOVERY_PASSWORD=$(openssl rand -hex 24)
 SESSION_SECRET=$(openssl rand -hex 32)
 printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Historical: `%s`\n- Harness: `%s`\n' \
     "$candidate_sha" "$historical_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+if [[ "$functional_recovery" == yes ]]; then
+    printf -- '- Suite: `functional-recovery`\n- FFG lifetime observations are deferred for this qualification.\n' \
+        >> "$GITHUB_STEP_SUMMARY"
+fi
 
 docker_root=$(docker info --format '{{.DockerRootDir}}')
 
@@ -1191,7 +1208,10 @@ for site in "${sites[@]}"; do
     job "$new" "$migrated" '' fs-probe "$site" | tee -a "$GITHUB_STEP_SUMMARY"
     job "$new" "$migrated" '' migrate "$site" | tee -a "$GITHUB_STEP_SUMMARY"
     start_app "$app" "$new" "$migrated" "$site" pre-publication-startup
-    if [[ "$site" == ffg ]]; then
+    if [[ "$functional_recovery" == yes ]]; then
+        timeout -k 3s 183s docker exec "$app" node /recovery.mjs publish "$site"
+        one_writer "$app" "$migrated" "$site" post-publication
+    elif [[ "$site" == ffg ]]; then
         publish_observed_ffg "$app" "$migrated"
         if [[ "$attribution_replay" == yes ]]; then
             lifetime_volume=$(volume_path "$migrated" bounded 2>/dev/null) ||
@@ -1213,12 +1233,14 @@ for site in "${sites[@]}"; do
            ! -e "$scratch/sets/$site/.staging-backup-set-active" ]] || fail "checkpoint refusal was inconclusive"
         printf -- '- %s: checkpoint refused while its one publication writer was active.\n' "$site" >> "$GITHUB_STEP_SUMMARY"
     fi
-    if [[ "$site" == ffg ]]; then
-        if ! lifetime_volume=$(volume_path "$migrated" bounded 2>/dev/null); then
-            watchdog_notice 2 'FFG shutdown safety failed: unable to resolve diagnostic volume\n'
+    if [[ "$site" == ffg || "$functional_recovery" == yes ]]; then
+        shutdown_site=FFG
+        if [[ "$site" == tta ]]; then shutdown_site=TTA; fi
+        if ! publication_volume=$(volume_path "$migrated" bounded 2>/dev/null); then
+            watchdog_notice 2 '%s shutdown safety failed: unable to resolve diagnostic volume\n' "$shutdown_site"
             exit 1
         fi
-        stop_observed_app "$app" "$migrated" "$lifetime_volume"
+        stop_observed_app "$app" "$migrated" "$publication_volume" "$shutdown_site"
     else
         stop_app "$app" "$migrated"
     fi

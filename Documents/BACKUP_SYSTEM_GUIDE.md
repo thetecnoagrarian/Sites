@@ -536,6 +536,37 @@ drops subsequent writes. Successful file and directory synchronization calls
 establish behavior on the runner filesystem. Physical power-loss durability
 requires separate evidence.
 
+### Functional recovery qualification for the gallery candidate
+
+The owner approved `functional-recovery` for gallery candidate
+`caf607095dfa665fee61a375f3e1771937f825bd` on
+`dev/phase2-media-infrastructure-wip`. The manual suite uses the existing
+GitHub-hosted native AMD64 job and historical pin. The scope is limited to this
+candidate. The suite still requires exact `[[PID, 2]]` before and after
+publication, active-checkpoint refusal, restart prevention, complete zero-handle
+and mount checks, read-only backup capture, digest and archive verification,
+fresh private volumes, migration through `0004`, SQLite integrity and foreign
+keys, restored media and HTTP checks, Case B, forward recovery, and scoped cleanup
+for both sites. A failed or unavailable required check fails the qualification.
+
+The suite uses the existing synthetic publication fixture to exercise the
+65-photo FFG gallery and hero receipt without the lifetime protocol. FFG
+milestone and idle descriptor samples are deferred. The original `recovery`
+suite still requires them. `FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED` is
+recorded only after the functional rehearsal and resource cleanup succeed.
+Native functional qualification is pending.
+
+[Run #14](https://github.com/thetecnoagrarian/Sites/actions/runs/45966798220)
+failed exact post-publication writer admission on an earlier revision after a
+complete census found two additional read-only upload handles.
+[Run #27](https://github.com/thetecnoagrarian/Sites/actions/runs/47233783796)
+passed native application validation for the gallery candidate.
+[Run #28](https://github.com/thetecnoagrarian/Sites/actions/runs/47300372164)
+failed full recovery on unstable hero-redirect and after-removal observations.
+Its post-publication writer gate did not run. Case A still needs a compatible
+immutable rollback image. See the [deployment runbook](DEPLOYMENT_RUNBOOK.md)
+for the production preflight and rollout gates.
+
 ### Census-only runner experiment
 
 The development workflow's manual `census` suite compares the privileged

@@ -14,6 +14,7 @@ on:
         options:
           - validation
           - recovery
+          - functional-recovery
           - census
           - census-provenance
           - census-provenance-fault
@@ -934,7 +935,7 @@ jobs:
 
   rehearse-recovery:
     name: Rehearse isolated recovery on native Linux AMD64
-    if: ${{ inputs.suite == 'recovery' || inputs.suite == 'ffg-census-attribution' }}
+    if: ${{ inputs.suite == 'recovery' || inputs.suite == 'functional-recovery' || inputs.suite == 'ffg-census-attribution' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -973,15 +974,22 @@ jobs:
           path: historical
 
       - name: Rehearse stopped-site recovery
+        id: rehearsal
         working-directory: harness
         env:
           RECOVERY_SUITE: ${{ inputs.suite }}
         run: bash tests/native-amd64-recovery.sh ../candidate ../historical
 
       - name: Clean up rehearsal resources
+        id: rehearsal_cleanup
         if: ${{ always() && hashFiles('harness/tests/native-amd64-recovery.sh') != '' }}
         working-directory: harness
         run: bash tests/native-amd64-recovery.sh --cleanup
+
+      - name: Record functional recovery qualification
+        if: ${{ success() && inputs.suite == 'functional-recovery' && steps.rehearsal.outcome == 'success' && steps.rehearsal_cleanup.outcome == 'success' }}
+        run: |
+          printf '\n- `FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED`\n' >> "$GITHUB_STEP_SUMMARY"
 
   census-provenance-fault:
     name: Test orphan adoption and owned-child failure cleanup
