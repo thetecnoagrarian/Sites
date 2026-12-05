@@ -567,7 +567,9 @@ The suite uses the existing synthetic publication fixture to exercise the
 milestone and idle descriptor samples are deferred. The original `recovery`
 suite still requires them. `FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED` is
 recorded only after the functional rehearsal and resource cleanup succeed.
-Native functional qualification is pending.
+[Run #31](https://github.com/thetecnoagrarian/Sites/actions/runs/47453171756/job/145459879856)
+passed native functional recovery for the pinned gallery candidate using
+harness `5852b31d49c7d1c3dccfd90008ae8daac509e2c4`.
 
 [Run #14](https://github.com/thetecnoagrarian/Sites/actions/runs/45966798220)
 on an earlier revision and [Run #30](https://github.com/thetecnoagrarian/Sites/actions/runs/47446375991)
@@ -582,6 +584,36 @@ failed full recovery on unstable hero-redirect and after-removal observations.
 Its post-publication writer gate did not run. Case A still needs a compatible
 immutable rollback image. See the [deployment runbook](DEPLOYMENT_RUNBOOK.md)
 for the production preflight and rollout gates.
+
+### Case A software rollback compatibility
+
+The manual `case-a-rollback` suite pins candidate
+`caf607095dfa665fee61a375f3e1771937f825bd` and predecessor
+`9ab78d840c1cec2bdbc1a140c93afab28a29a10b` independently of the harness.
+Each site uses one disposable synthetic volume through candidate publication,
+predecessor read and edit, and return to the same candidate image. FFG exercises
+a 65-photo gallery edit and a second managed hero generation. TTA exercises an
+article and media-caption edit. The rehearsal checks migration `0004`, SQLite
+integrity and foreign keys, preservation of accepted state and media authority,
+and public and private media boundaries. It uses the category-aware writer gate
+and requires complete zero-handle closure at every image transition. Case B,
+checkpoint restore, and active-publication lifetime sampling are outside this
+suite. The marker `CASE_A_NATIVE_AMD64_ROLLBACK_COMPATIBILITY_VALIDATED`
+requires both sites and scoped cleanup to pass. Native Case A remains pending.
+
+The run records each image's source SHA and immutable local Docker image ID
+before exercising it. Scoped cleanup removes the disposable images. A later
+rebuild requires image identity verification. If retained images are needed for
+production, separately authorize retention or transfer through existing
+infrastructure and verify the exact production rollback image identities for
+both sites.
+
+The predecessor is a conditional emergency option. It lacks the candidate's
+logging and analytics privacy hardening, shared upload admission limits, and
+cleanup for post-parse CSRF verifier exceptions. Shared application, schema,
+dependency, and publication defects can persist across the swap. Production
+use requires an explicit owner decision accepting the temporary loss of those
+protections. See the [deployment runbook](DEPLOYMENT_RUNBOOK.md).
 
 ### Census-only runner experiment
 

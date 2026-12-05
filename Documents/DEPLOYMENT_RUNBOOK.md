@@ -191,8 +191,8 @@ pattern failed the former exact gate in Runs #14 and #30. Those verdicts stand,
 and the evidence has not demonstrated a resource leak or continuous writer
 exclusion. Full recovery and attribution-only admission remain exact.
 Stopped-site zero-handle closure, backup, and restoration gates remain in force.
-FFG lifetime observations are deferred and native functional qualification is
-pending. See the [qualification scope and run history](BACKUP_SYSTEM_GUIDE.md#functional-recovery-qualification-for-the-gallery-candidate).
+FFG lifetime observations are deferred. Run #31 passed native functional
+qualification. See the [qualification scope and run history](BACKUP_SYSTEM_GUIDE.md#functional-recovery-qualification-for-the-gallery-candidate).
 Production still requires a compatible Case A rollback image and separately
 authorized verification of live ingress, writer exclusion, a coherent recovery
 point, migration readiness, and disk and inode headroom.
@@ -1287,6 +1287,15 @@ Node 24 migration image anchors verified present on 2026-08-24:
 - The Tecnoagrarian Node 24 production image: `sha256:26303c47ffaac3881f361b582240dd7c98aba53948dc063cbe2f766a51dde883`.
 
 Image presence is point-in-time evidence, not a permanent retention guarantee. Reverify every required rollback anchor before future production work.
+
+For the gallery release candidate, [Run #31](https://github.com/thetecnoagrarian/Sites/actions/runs/47453171756/job/145459879856)
+passed native functional recovery under the owner-approved scope. Case A still
+requires a successful same-volume native software round trip and verification
+of the exact immutable rollback images available to production. The proposed
+predecessor lacks the candidate's logging and analytics privacy hardening,
+shared upload admission limits, and post-parse CSRF verifier exception cleanup.
+Any emergency production use requires separate owner approval of that tradeoff.
+See [Case A software rollback compatibility](BACKUP_SYSTEM_GUIDE.md#case-a-software-rollback-compatibility).
 
 Explicit-approval rollback actions:
 

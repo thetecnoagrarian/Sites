@@ -3,6 +3,7 @@ set -euo pipefail
 umask 077
 
 historical_sha=b50a41f02aeda58d36798997ff8bd2f9fe56a018
+case_a_sha=9ab78d840c1cec2bdbc1a140c93afab28a29a10b
 here=$(cd -- "$(dirname -- "$0")" && pwd -P)
 fixture="$here/fixtures/native-recovery-site.mjs"
 host_check="$here/fixtures/native-recovery-host.py"
@@ -786,7 +787,7 @@ cleanup() {
     ids=$(docker volume ls -q --filter "label=$label") || return 1
     for name in $ids; do docker volume rm "$name" >/dev/null || status=1; done
     for name in ffg tta; do
-        for other in candidate historical; do
+        for other in candidate historical predecessor; do
             local image="$tag-$name:$other"
             if [[ "$(docker image inspect --format '{{index .Config.Labels "org.sites.native-recovery"}}' "$image" 2>/dev/null)" == "$tag" ]]; then
                 docker image rm "$image" >/dev/null || status=1
@@ -826,19 +827,21 @@ if [[ "${1:-}" == --cleanup ]]; then
     exit
 fi
 
-[[ $# == 2 ]] || fail "supply candidate and historical checkout paths"
+[[ $# == 2 ]] || fail "supply candidate and comparison checkout paths"
 [[ -n "${TARGET_REVISION:-}" ]] || fail "missing candidate revision"
 [[ "$TARGET_REVISION" =~ ^[0-9a-fA-F]{40}$ ]] || fail "candidate revision must be a full 40-character commit SHA"
 candidate_sha=$(printf '%s' "$TARGET_REVISION" | tr '[:upper:]' '[:lower:]')
 [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || fail "invalid workflow revision"
 [[ "$(git -C "$here/.." rev-parse --verify 'HEAD^{commit}')" == "$GITHUB_SHA" ]] || fail "harness SHA mismatch"
 candidate=$(cd -- "$1" && pwd -P)
-historical=$(cd -- "$2" && pwd -P)
-[[ "$candidate" != "$historical" ]] || fail "candidate and historical must use separate build contexts"
+comparison=$(cd -- "$2" && pwd -P)
+[[ "$candidate" != "$comparison" ]] || fail "candidate and comparison must use separate build contexts"
 [[ "$(git -C "$candidate" rev-parse --verify 'HEAD^{commit}')" == "$candidate_sha" ]] || fail "candidate SHA mismatch"
-[[ "$(git -C "$historical" rev-parse --verify 'HEAD^{commit}')" == "$historical_sha" ]] || fail "historical SHA mismatch"
 attribution_replay=no
 functional_recovery=no
+case_a_rollback=no
+comparison_release=historical
+comparison_sha=$historical_sha
 sites=(ffg tta)
 unset RECOVERY_ATTRIBUTION_SHELL
 case "${RECOVERY_SUITE:-recovery}" in
@@ -849,6 +852,15 @@ case "${RECOVERY_SUITE:-recovery}" in
             fail "functional recovery requires the approved gallery candidate and development ref"
         functional_recovery=yes
         ;;
+    case-a-rollback)
+        [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
+           "$candidate_sha" == caf607095dfa665fee61a375f3e1771937f825bd ]] ||
+            fail "Case A requires the approved gallery candidate and development ref"
+        case_a_rollback=yes
+        functional_recovery=yes
+        comparison_release=predecessor
+        comparison_sha=$case_a_sha
+        ;;
     ffg-census-attribution)
         [[ "${GITHUB_REF:-}" == refs/heads/dev/phase2-media-infrastructure-wip &&
            "$candidate_sha" == "$GITHUB_SHA" ]] || fail "attribution requires the exact development revision"
@@ -858,7 +870,10 @@ case "${RECOVERY_SUITE:-recovery}" in
         ;;
     *) fail "unknown recovery suite" ;;
 esac
-for source in "$candidate" "$historical"; do
+for source in "$candidate" "$comparison"; do
+    if [[ "$source" == "$comparison" ]]; then
+        [[ "$(git -C "$source" rev-parse --verify 'HEAD^{commit}')" == "$comparison_sha" ]] || fail "$comparison_release SHA mismatch"
+    fi
     [[ "$(git -C "$source" rev-parse --show-toplevel)" == "$source" ]] || fail "build context must be a checkout root"
     source_status=$(git -C "$source" status --porcelain --untracked-files=all) || fail "cannot inspect build context"
     [[ -z "$source_status" ]] || fail "dirty build context"
@@ -1076,9 +1091,14 @@ trap 'exit 143' TERM
 export RECOVERY_PASSWORD SESSION_SECRET
 RECOVERY_PASSWORD=$(openssl rand -hex 24)
 SESSION_SECRET=$(openssl rand -hex 32)
-printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Historical: `%s`\n- Harness: `%s`\n' \
-    "$candidate_sha" "$historical_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
-if [[ "$functional_recovery" == yes ]]; then
+if [[ "$case_a_rollback" == yes ]]; then
+    printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Case A predecessor: `%s`\n- Harness: `%s`\n- Suite: `case-a-rollback`\n' \
+        "$candidate_sha" "$comparison_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+else
+    printf '# Isolated native AMD64 recovery\n\n- Candidate: `%s`\n- Historical: `%s`\n- Harness: `%s`\n' \
+        "$candidate_sha" "$historical_sha" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [[ "$functional_recovery" == yes && "$case_a_rollback" == no ]]; then
     printf -- '- Suite: `functional-recovery`\n- FFG lifetime observations are deferred for this qualification.\n' \
         >> "$GITHUB_STEP_SUMMARY"
 fi
@@ -1087,9 +1107,9 @@ docker_root=$(docker info --format '{{.DockerRootDir}}')
 
 # The only build inputs are the clean pinned source checkouts, not the harness.
 declare -A images
-for release in candidate historical; do
+for release in candidate "$comparison_release"; do
     source=$candidate
-    if [[ "$release" == historical ]]; then source=$historical; fi
+    if [[ "$release" == "$comparison_release" ]]; then source=$comparison; fi
     for site in "${sites[@]}"; do
         site_dir=fruitionforestgarden
         if [[ "$site" == tta ]]; then site_dir=thetecnoagrarian; fi
@@ -1108,10 +1128,14 @@ for release in candidate historical; do
     done
 done
 
-TMPDIR="$scratch" python3 "$host_check" self-test
-TMPDIR="$scratch" python3 "$host_check" lifetime-self-test
-lifetime_shell_self_test
-sudo -n env TMPDIR="$scratch" python3 "$host_check" census-self-test
+if [[ "$case_a_rollback" == yes ]]; then
+    TMPDIR="$scratch" writer_self_test
+else
+    TMPDIR="$scratch" python3 "$host_check" self-test
+    TMPDIR="$scratch" python3 "$host_check" lifetime-self-test
+    lifetime_shell_self_test
+    sudo -n env TMPDIR="$scratch" python3 "$host_check" census-self-test
+fi
 docker run --rm --network none --label "$label" --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
     --entrypoint bash "${images[ffg-candidate]}" -euc "$(declare -f verify_database database_self_test)
 database_self_test"
@@ -1274,6 +1298,46 @@ restore() {
     quiescent "$volume" || fail "restore target is not closed before boot"
     measure "$volume" "$site $phase restored"
 }
+
+case_a_round_trip() {
+    local site=$1 new=$2 predecessor=$3 app="$tag-$1-app" volume="$tag-$1-case-a"
+    local directory display_site=FFG
+    [[ "$new" != "$predecessor" ]] || fail "Case A requires distinct application images"
+    if [[ "$site" == tta ]]; then display_site=TTA; fi
+    new_volume "$volume"
+    directory=$(volume_path "$volume" bounded) || fail "unable to resolve Case A volume"
+    docker run --rm --network none --label "$label" --user 0:0 \
+        --mount "$(data_mount "$volume")" --entrypoint sh "$new" \
+        -ec 'chown 1001:1001 /app/data; chmod 700 /app/data'
+    job "$new" "$volume" '' seed-case-a "$site"
+    start_app "$app" "$new" "$volume" "$site" case-a-candidate-startup
+    timeout -k 3s 183s docker exec "$app" node /recovery.mjs publish "$site"
+    timeout -k 3s 120s docker exec "$app" node /recovery.mjs case-a-before "$site" > "$scratch/$site.case-a-before"
+    check_writer "$app" "$volume" "$site" case-a-candidate-published
+    stop_observed_app "$app" "$volume" "$directory" "$display_site"
+
+    start_app "$app" "$predecessor" "$volume" "$site" case-a-predecessor-startup
+    timeout -k 3s 120s docker exec "$app" node /recovery.mjs case-a-before "$site" |
+        cmp "$scratch/$site.case-a-before" - || fail "$site predecessor changed candidate-created state"
+    timeout -k 3s 120s docker exec "$app" node /recovery.mjs case-a-edit "$site" > "$scratch/$site.case-a-after"
+    check_writer "$app" "$volume" "$site" case-a-predecessor-edited
+    stop_observed_app "$app" "$volume" "$directory" "$display_site"
+
+    start_app "$app" "$new" "$volume" "$site" case-a-candidate-return
+    timeout -k 3s 120s docker exec "$app" node /recovery.mjs case-a-after "$site" |
+        cmp "$scratch/$site.case-a-after" - || fail "$site candidate did not preserve predecessor edits"
+    stop_observed_app "$app" "$volume" "$directory" "$display_site"
+    printf -- '- %s Case A passed: unchanged volume, preserved accepted state, verified predecessor edits and candidate return.\n' \
+        "$site" >> "$GITHUB_STEP_SUMMARY"
+}
+
+if [[ "$case_a_rollback" == yes ]]; then
+    for site in "${sites[@]}"; do
+        case_a_round_trip "$site" "${images["$site-candidate"]}" "${images["$site-predecessor"]}"
+    done
+    record_usage "after Case A rollback compatibility"
+    exit 0
+fi
 
 for site in "${sites[@]}"; do
     old=${images["$site-historical"]}

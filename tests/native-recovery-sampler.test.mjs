@@ -308,6 +308,7 @@ test('FFG attribution restores a fresh volume and exits before the candidate che
       RECOVERY_SUITE=ffg-census-attribution
       GITHUB_REF=refs/heads/dev/phase2-media-infrastructure-wip
       candidate_sha=target GITHUB_SHA=target BASHPID=123
+      historical_sha=historical
       GITHUB_STEP_SUMMARY=$scratch/step-summary
       app=app old=historical-image new=candidate-image source=seeded-volume migrated=restored-volume
       fail() { printf '%s\n' "$*" >&2; exit 90; }
@@ -363,6 +364,7 @@ function runRecoveryPhases(suite, fault, status, overrides = '') {
     tag=synthetic label=synthetic
     candidate_sha=$1
     GITHUB_SHA=harness
+    historical_sha=historical
     mock_removed=no
     mock_id=$(printf '%064d' 1)
     old=historical-image new=candidate-image
@@ -523,6 +525,195 @@ test('functional result marker requires the selected rehearsal and its always-ru
   assert.doesNotMatch(harness, /FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/);
 });
 
+const caseAPredecessor = '9ab78d840c1cec2bdbc1a140c93afab28a29a10b';
+
+test('Case A pins both sources on the development ref before image work', () => {
+  const checkout = harness.match(/^for source in "\$candidate" "\$comparison"; do\n[\s\S]+?^done/m)?.[0];
+  assert.ok(suiteSelection && checkout);
+  for (const [fault, status, evidence] of [
+    ['none', 0, /predecessor checkout accepted/],
+    ['ref', 1, /requires the approved gallery candidate and development ref/],
+    ['candidate', 1, /requires the approved gallery candidate and development ref/],
+    ['predecessor', 1, /predecessor SHA mismatch/],
+  ]) {
+    const result = runCase([
+      `fault=${fault} candidate_sha=${functionalCandidate} case_a_sha=${caseAPredecessor}`,
+      String.raw`
+        RECOVERY_SUITE=case-a-rollback historical_sha=historical candidate=/synthetic/candidate comparison=/synthetic/predecessor
+        GITHUB_REF=refs/heads/dev/phase2-media-infrastructure-wip
+        if [[ "$fault" == ref ]]; then GITHUB_REF=refs/heads/main; fi
+        if [[ "$fault" == candidate ]]; then candidate_sha=unapproved; fi
+        fail() { printf '%s\n' "$*" >&2; exit 1; }
+        git() {
+          case "$4" in
+            --show-toplevel) printf '%s\n' "$2" ;;
+            --verify) if [[ "$fault" != predecessor ]]; then printf '%s\n' "$case_a_sha"; fi ;;
+            --porcelain) : ;;
+            *) return 97 ;;
+          esac
+        }
+      `, suiteSelection, checkout,
+      '[[ "$functional_recovery/$case_a_rollback/$comparison_release" == yes/yes/predecessor ]]',
+      'printf "predecessor checkout accepted\n"'
+    ].join('\n'), status);
+    assert.match(result.stdout + result.stderr, evidence, fault);
+  }
+});
+
+function runCaseARoundTrip(fault, status, overrides = '') {
+  const stubs = String.raw`
+    tag=synthetic label=synthetic GITHUB_STEP_SUMMARY=$scratch/step-summary
+    functional_recovery=yes mock_id=$(printf '%064d' 1)
+    volume_path() { printf '/synthetic/%s' "$1"; }
+    timeout() { shift 3; "$@"; }
+    watchdog_notice() { local destination=$1; shift; printf "$@" >&"$destination"; }
+    fail() { printf '%s\n' "$*" >&2; exit 1; }
+    new_volume() { printf 'volume %s\n' "$1"; }
+    job() { printf 'seed %s %s %s\n' "$1" "$2" "$4"; }
+    data_mount() { printf '%s' "$1"; }
+    usage_report() { :; }
+    start_app() { image=$2; mounted_volume=$3; mock_removed=no; printf 'start %s %s %s\n' "$image" "$mounted_volume" "$5"; }
+    check_writer() { [[ "$2" == "$mounted_volume" ]]; printf 'writer %s\n' "$4"; }
+    lifetime() { fail 'Case A invoked deferred lifetime sampling'; }
+    sudo() {
+      [[ "$*" == *" census /synthetic/$mounted_volume" ]] || return 97
+      if [[ "$fault/$image" == closure/predecessor-image ]]; then printf '[[321, 0]]\n'; else printf '[]\n'; fi
+    }
+    docker() {
+      case "$1" in
+        run) : ;;
+        inspect)
+          case "$3" in
+            '{{.Id}} {{.HostConfig.RestartPolicy.Name}}') printf '%s no\n' "$mock_id" ;;
+            '{{.State.Running}} {{.State.Pid}} {{.HostConfig.RestartPolicy.Name}}') printf 'false 0 no\n' ;;
+            *) return 97 ;;
+          esac ;;
+        stop) : ;;
+        rm) mock_removed=yes ;;
+        ps) if [[ "$2/$mock_removed" == -aq/no ]]; then printf '%s\n' "$mock_id"; fi ;;
+        exec)
+          printf 'fixture %s %s %s\n' "$image" "$5" "$6" >&2
+          case "$5/$image/$fault" in
+            publish/candidate-image/*) : ;;
+            case-a-before/predecessor-image/loss) printf 'changed baseline\n' ;;
+            case-a-before/*/*) printf 'baseline\n' ;;
+            case-a-edit/predecessor-image/write) return 47 ;;
+            case-a-edit/predecessor-image/*) printf 'edited state\n' ;;
+            case-a-after/candidate-image/return) printf 'lost edit\n' ;;
+            case-a-after/candidate-image/*) printf 'edited state\n' ;;
+            *) return 97 ;;
+          esac ;;
+        *) return 97 ;;
+      esac
+    }
+    trap finish EXIT
+  `;
+  return runCase([
+    ...['observe_shutdown', 'stop_observed_app', 'case_a_round_trip'].map(shellFunction),
+    stubs, `fault=${fault}`, overrides,
+    'for site in ffg tta; do case_a_round_trip "$site" candidate-image "${predecessor_image:-predecessor-image}"; done'
+  ].join('\n'), status);
+}
+
+test('Case A uses one volume per site and returns to the same candidate image', () => {
+  const result = runCaseARoundTrip('none', 0);
+  for (const site of ['ffg', 'tta']) {
+    const volume = 'synthetic-' + site + '-case-a';
+    assert.deepEqual(result.stdout.split('\n').filter(line => line.startsWith('start ') && line.includes(volume)), [
+      `start candidate-image ${volume} case-a-candidate-startup`,
+      `start predecessor-image ${volume} case-a-predecessor-startup`,
+      `start candidate-image ${volume} case-a-candidate-return`,
+    ]);
+    assert.equal(result.stdout.split('\n').filter(line => line === `volume ${volume}`).length, 1);
+    assert.match(result.stderr, new RegExp('fixture predecessor-image case-a-edit ' + site));
+    assert.match(result.summary.toString(), new RegExp(site + ' Case A passed'));
+  }
+  assert.equal(result.stdout.match(/after-removal no running mounts and zero publication descriptors/g)?.length, 6);
+  assert.doesNotMatch(result.stdout + result.stderr, /restore|checkpoint|lifetime sampling/);
+  assert.match(result.stdout, /scoped cleanup/);
+});
+
+test('Case A rejects identity, state, write, closure, return and cleanup failures', () => {
+  for (const [fault, status, evidence, override] of [
+    ['none', 1, /requires distinct application images/, 'predecessor_image=candidate-image'],
+    ['loss', 1, /predecessor changed candidate-created state/],
+    ['write', 47, /predecessor-image case-a-edit/],
+    ['closure', 1, /after-removal surviving-publication-descriptors/],
+    ['return', 1, /candidate did not preserve predecessor edits/],
+    ['none', 1, /cleanup failed independently/, 'cleanup_status=1'],
+  ]) {
+    const result = runCaseARoundTrip(fault, status, override);
+    assert.match(result.stdout + result.stderr, evidence, fault);
+    if (['loss', 'write', 'closure'].includes(fault)) assert.doesNotMatch(result.stdout, /case-a-candidate-return/);
+    assert.match(result.stdout, /scoped cleanup/);
+  }
+});
+
+test('Case A has its own gated result and leaves the historical checkout to existing suites', () => {
+  const workflow = readFileSync(new URL('../.github/workflows/native-amd64-validation.yml', import.meta.url), 'utf8');
+  const job = workflow.match(/^  rehearse-recovery:\n[\s\S]+?(?=^  census-provenance-fault:)/m)?.[0];
+  assert.ok(job);
+  assert.match(workflow, /^\s+- case-a-rollback$/m);
+  assert.match(job, /Checkout the historical source\n\s+if: \$\{\{ inputs\.suite != 'case-a-rollback'/);
+  assert.match(job, /Checkout the Case A rollback source\n\s+if: \$\{\{ inputs\.suite == 'case-a-rollback'/);
+  assert.match(job, new RegExp('ref: ' + caseAPredecessor + '\\n\\s+persist-credentials: false\\n\\s+path: predecessor'));
+  assert.match(job, /inputs\.suite == 'case-a-rollback' && steps\.rehearsal\.outcome == 'success' && steps\.rehearsal_cleanup\.outcome == 'success' \}\}\n\s+run: \|\n\s+printf .*CASE_A_NATIVE_AMD64_ROLLBACK_COMPATIBILITY_VALIDATED/);
+  assert.equal(workflow.match(/CASE_A_NATIVE_AMD64_ROLLBACK_COMPATIBILITY_VALIDATED/g)?.length, 1);
+  assert.doesNotMatch(harness, /CASE_A_NATIVE_AMD64_ROLLBACK_COMPATIBILITY_VALIDATED/);
+});
+
+test('Case A accepts the intended predecessor edits and rejects unrelated state changes', () => {
+  const fixtureSource = readFileSync(new URL('./fixtures/native-recovery-site.mjs', import.meta.url), 'utf8');
+  const comparison = fixtureSource.match(/^function assertCaseAEdit\([^\n]+\n[\s\S]*?^}/m)?.[0];
+  const captions = fixtureSource.match(/^const caseA(?:Caption|ArticleEdit) = .*;$/gm);
+  assert.ok(comparison && captions?.length === 2);
+  const verify = new Function('assert', [...captions, comparison, 'return assertCaseAEdit;'].join('\n'))(assert);
+  for (const site of ['ffg', 'tta']) {
+    const gallery = site === 'ffg' ? [{ id: 'asset', caption: 'original' }] : [];
+    const before = {
+      ledger: { applied: ['0004'] }, protectedRows: { posts: ['historical'] }, legacyBytes: 'legacy',
+      state: {
+        post: { id: 2, title: 'article', body: '<p>accepted</p>', captions: '[""]',
+          body_gallery: gallery.length ? JSON.stringify({ version: 1, items: gallery }) : null },
+        gallery, assets: [{ id: 'asset', sha256: 'original bytes' }],
+        operations: [{ id: 'original', data: 'original receipt' }], drafts: [{ id: 'earlier draft' }]
+      },
+      authority: site === 'ffg' ? {
+        revision: 1, legacySelection: null, current: { kind: 'managed', generation: 'initial' },
+        publications: { initial: 'initial grant' }, operations: { initial: 'initial hero receipt' }
+      } : null
+    };
+    const after = structuredClone(before);
+    after.state.operations.push({ id: 'edit', data: 'edit receipt' });
+    if (site === 'ffg') {
+      after.state.drafts.push({ id: 'edit draft', operation_id: 'edit' });
+      after.state.gallery[0].caption = 'Case A predecessor caption';
+      after.state.post.body_gallery = JSON.stringify({ version: 1, items: after.state.gallery });
+      Object.assign(after.authority, { revision: 2, current: { kind: 'managed', generation: 'new' } });
+      after.authority.publications.new = 'new grant';
+      after.authority.operations.new = 'new hero receipt';
+    } else {
+      after.state.post.body += '<p>Case A predecessor article edit.</p>';
+      after.state.post.captions = '["Case A predecessor caption"]';
+    }
+    verify(before, after, site, 'edit', 'new');
+    const failures = [
+      [value => { value.state.post.title = 'unexpected rename'; }, /unexpected article fields/],
+      [value => { value.state.assets[0].sha256 = 'changed bytes'; }, /grants or media bytes/],
+      [value => { value.state.operations.shift(); }, /changed existing receipts/],
+      [value => { value.protectedRows.posts.length = 0; }, /protected database rows/],
+      [value => { value.state.drafts.length = 0; }, /changed existing drafts/],
+      [value => { value.state.drafts.push({ id: 'unexpected draft' }); }, /created unexpected drafts/],
+    ];
+    if (site === 'ffg') failures.push([value => { delete value.authority.operations.initial; }, /existing hero receipts/]);
+    for (const [mutate, error] of failures) {
+      const corrupted = structuredClone(after);
+      mutate(corrupted);
+      assert.throws(() => verify(before, corrupted, site, 'edit', 'new'), error);
+    }
+  }
+});
+
 test('resource metrics run inside one bounded foreground command and complete before census', () => {
   const reader = shellFunction('read_usage');
   assert.match(reader, /sudo -n timeout --foreground -k 1s 5s python3 -c/);
@@ -548,7 +739,7 @@ test('build and recovery milestones bracket the work and all protected scans kee
     'census', 'quiescent', 'require_closed_source', 'start_app', 'stop_app', 'checkpoint', 'restore']) {
     assert.doesNotMatch(shellFunction(name), /\b(record_usage|read_usage|sample_usage|monitor_usage)\b/, name);
   }
-  assert.match(harness, /^sudo -n env TMPDIR="\$scratch" python3 "\$host_check" census-self-test$/m);
+  assert.match(harness, /^ *sudo -n env TMPDIR="\$scratch" python3 "\$host_check" census-self-test$/m);
   assert.doesNotMatch(harness, /native-recovery-sampler\.sh/);
 });
 

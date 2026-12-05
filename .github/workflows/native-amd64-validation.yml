@@ -15,6 +15,7 @@ on:
           - validation
           - recovery
           - functional-recovery
+          - case-a-rollback
           - census
           - census-provenance
           - census-provenance-fault
@@ -935,7 +936,7 @@ jobs:
 
   rehearse-recovery:
     name: Rehearse isolated recovery on native Linux AMD64
-    if: ${{ inputs.suite == 'recovery' || inputs.suite == 'functional-recovery' || inputs.suite == 'ffg-census-attribution' }}
+    if: ${{ inputs.suite == 'recovery' || inputs.suite == 'functional-recovery' || inputs.suite == 'ffg-census-attribution' || inputs.suite == 'case-a-rollback' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -967,18 +968,32 @@ jobs:
           path: candidate
 
       - name: Checkout the historical source
+        if: ${{ inputs.suite != 'case-a-rollback' }}
         uses: actions/checkout@v4
         with:
           ref: b50a41f02aeda58d36798997ff8bd2f9fe56a018
           persist-credentials: false
           path: historical
 
+      - name: Checkout the Case A rollback source
+        if: ${{ inputs.suite == 'case-a-rollback' }}
+        uses: actions/checkout@v4
+        with:
+          ref: 9ab78d840c1cec2bdbc1a140c93afab28a29a10b
+          persist-credentials: false
+          path: predecessor
+
       - name: Rehearse stopped-site recovery
         id: rehearsal
         working-directory: harness
         env:
           RECOVERY_SUITE: ${{ inputs.suite }}
-        run: bash tests/native-amd64-recovery.sh ../candidate ../historical
+        run: |
+          if [[ "$RECOVERY_SUITE" == case-a-rollback ]]; then
+            bash tests/native-amd64-recovery.sh ../candidate ../predecessor
+          else
+            bash tests/native-amd64-recovery.sh ../candidate ../historical
+          fi
 
       - name: Clean up rehearsal resources
         id: rehearsal_cleanup
@@ -990,6 +1005,11 @@ jobs:
         if: ${{ success() && inputs.suite == 'functional-recovery' && steps.rehearsal.outcome == 'success' && steps.rehearsal_cleanup.outcome == 'success' }}
         run: |
           printf '\n- `FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED`\n' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record Case A rollback compatibility qualification
+        if: ${{ success() && inputs.suite == 'case-a-rollback' && steps.rehearsal.outcome == 'success' && steps.rehearsal_cleanup.outcome == 'success' }}
+        run: |
+          printf '\n- `CASE_A_NATIVE_AMD64_ROLLBACK_COMPATIBILITY_VALIDATED`\n' >> "$GITHUB_STEP_SUMMARY"
 
   census-provenance-fault:
     name: Test orphan adoption and owned-child failure cleanup

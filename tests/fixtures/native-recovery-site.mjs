@@ -18,6 +18,8 @@ const published = 'recovery-published-article';
 const draftTitle = 'Recovery private follow-up';
 const temporary = 'recovery-private.jpg';
 const baked = '/downloads/self-rulership-through-abundance.pdf';
+const caseACaption = 'Case A predecessor caption';
+const caseAArticleEdit = '<p>Case A predecessor article edit.</p>';
 const baseline = ['0000_existing_schema', '0001_public_author_publication_model'];
 const forward = ['0002_body_gallery', '0003_media_publications', '0004_gallery_drafts'];
 const digest = buffer => createHash('sha256').update(buffer).digest('hex');
@@ -124,7 +126,7 @@ const historyRows = db => ({
     users: db.prepare('SELECT id, username, role, password_hash FROM users ORDER BY id').all()
 });
 
-async function seed() {
+async function seed(caseA = false) {
     const { initializeDatabase } = await core('database/init.js');
     const { setDatabase } = await core('models/db.js');
     const { default: User } = await core('models/user.js');
@@ -145,7 +147,7 @@ async function seed() {
             body: '<p>Synthetic historical post.</p><img src="/uploads/historical.jpg">',
             description: 'Historical fixture', created_at: '2020-06-05', author_id: 1 });
     } finally { db.close(); }
-    if (site === 'ffg') {
+    if (site === 'ffg' && !caseA) {
         const input = path.join(data, 'seed-hero.jpg');
         await fs.writeFile(input, bytes, { mode: 0o600 });
         const { publishHeroImage } = await hero('heroImageStore.js');
@@ -200,6 +202,26 @@ async function observePublication(publish, run, input = process.stdin, emit = li
         reader.close();
         input.pause();
     }
+}
+
+async function publishHero(client, photo, milestone) {
+    const page = await getText(client, '/admin/hero-image');
+    const operation = field(page, 'heroOperationId');
+    const upload = form({ _csrf: field(page, '_csrf'), heroOperationId: operation });
+    addPhoto(upload, 'heroImage', await image(photo));
+    const response = await expectStatus(await client('/admin/hero-image/upload',
+        { method: 'POST', body: upload }), 302, 'publish managed hero');
+    assert.equal(response.headers.get('location'), '/admin/hero-image');
+    if (milestone) {
+        await response.arrayBuffer();
+        await milestone('hero-redirect');
+    }
+    const result = await (await expectStatus(await client('/admin/hero-image/operations/' + operation),
+        200, 'hero receipt')).json();
+    assert.equal(result.state, 'accepted');
+    assert.equal(result.generation, operation);
+    if (milestone) await milestone('hero-receipt');
+    return operation;
 }
 
 async function publish(client, milestone) {
@@ -264,22 +286,7 @@ async function publish(client, milestone) {
         }), 200, 'save separate private draft');
         assert((await getText(client, (await saved.json()).editUrl)).includes(draftTitle));
 
-        const page = await getText(client, '/admin/hero-image');
-        const operation = field(page, 'heroOperationId');
-        const upload = form({ _csrf: field(page, '_csrf'), heroOperationId: operation });
-        addPhoto(upload, 'heroImage', await image(74));
-        const response = await expectStatus(await client('/admin/hero-image/upload',
-            { method: 'POST', body: upload }), 302, 'publish managed hero');
-        assert.equal(response.headers.get('location'), '/admin/hero-image');
-        if (milestone) {
-            await response.arrayBuffer();
-            await milestone('hero-redirect');
-        }
-        const result = await (await expectStatus(await client('/admin/hero-image/operations/' + operation),
-            200, 'hero receipt')).json();
-        assert.equal(result.state, 'accepted');
-        assert.equal(result.generation, operation);
-        if (milestone) await milestone('hero-receipt');
+        await publishHero(client, 74, milestone);
     }
 }
 
@@ -296,7 +303,7 @@ function assertExactGrants(gallery, highlights, grantIds) {
     assert.deepEqual(new Set(grantIds), new Set([...galleryIds, ...highlightIds]), 'Unexpected published grant membership');
 }
 
-async function acceptedState() {
+async function acceptedState(edited = false) {
     const { createPostMediaGrantProvider, readMediaOperation } = await core('models/media-publication.js');
     const { managedMediaSegments } = await core('utils/private-media.js');
     const db = openDatabase();
@@ -308,9 +315,10 @@ async function acceptedState() {
         assert.equal(gallery.length, site === 'ffg' ? 65 : 0);
         assert.equal(highlights.length, site === 'ffg' ? 2 : 1);
         const operations = db.prepare("SELECT * FROM media_publications WHERE record_type = 'operation' AND state = 'published' ORDER BY id").all();
-        assert.equal(operations.length, 1);
-        const op = operations[0];
-        assert.equal(readMediaOperation(db, op.id, op.owner_user_id).data.receipt.postId, post.id);
+        assert.equal(operations.length, edited ? 2 : 1);
+        for (const op of operations) {
+            assert.equal(readMediaOperation(db, op.id, op.owner_user_id).data.receipt.postId, post.id);
+        }
         const rows = db.prepare("SELECT id, data FROM media_publications WHERE record_type = 'asset' ORDER BY id").all();
         assert.equal(rows.length, gallery.length + highlights.length);
         const grant = createPostMediaGrantProvider(db);
@@ -341,22 +349,32 @@ async function acceptedState() {
     } finally { db.close(); }
 }
 
-async function heroState() {
+async function heroState({ caseA = false, edited = false } = {}) {
     const { readHeroManifest, readHeroIntegrityStatus, readHeroOperationReceipt } = await hero('heroPublicationManifest.js');
     const manifest = await readHeroManifest(uploads);
     assert.equal(manifest.version, 2);
-    assert(manifest.legacySelection);
+    if (caseA) assert.equal(manifest.legacySelection, null);
+    else assert(manifest.legacySelection);
     assert.equal(manifest.current.kind, 'managed');
     const id = manifest.current.generation;
-    const selected = manifest.publications[id];
-    const dir = path.join(uploads, '.media', 'hero', id);
     const receipt = await readHeroOperationReceipt(uploads, id, 1);
     assert.equal(receipt.generation, id);
-    assert.deepEqual(receipt.previousSelection, { kind: 'legacy', generation: manifest.legacySelection });
+    if (caseA) {
+        assert.equal(Object.keys(manifest.publications).length, edited ? 2 : 1);
+        assert.equal(Object.keys(manifest.operations).length, edited ? 2 : 1);
+        const previous = Object.keys(manifest.publications).find(generation => generation !== id);
+        assert.deepEqual(receipt.previousSelection, edited ? { kind: 'managed', generation: previous } : null);
+    } else {
+        assert.deepEqual(receipt.previousSelection, { kind: 'legacy', generation: manifest.legacySelection });
+    }
     assert.equal((await readHeroIntegrityStatus(uploads)).state, 'ok');
-    assert.equal(await fileDigest(path.join(dir, '.source', 'current-source.' + selected.source.extension)), selected.source.sha256);
-    for (const [name, facts] of Object.entries(selected.variants)) {
-        assert.equal(await fileDigest(path.join(dir, name)), facts.sha256);
+    for (const generation of caseA ? Object.keys(manifest.publications) : [id]) {
+        const selected = manifest.publications[generation];
+        const dir = path.join(uploads, '.media', 'hero', generation);
+        assert.equal(await fileDigest(path.join(dir, '.source', 'current-source.' + selected.source.extension)), selected.source.sha256);
+        for (const [name, facts] of Object.entries(selected.variants)) {
+            assert.equal(await fileDigest(path.join(dir, name)), facts.sha256);
+        }
     }
     return manifest;
 }
@@ -391,7 +409,7 @@ async function httpBytes(client, url, file, conditional = false) {
     }), 304, 'conditional ' + url);
 }
 
-async function verifyHttp(postMigration) {
+async function verifyHttp(postMigration, options = {}) {
     const client = makeClient({ anonymous: true });
     const editor = makeClient();
     await getText(client, '/health');
@@ -403,15 +421,17 @@ async function verifyHttp(postMigration) {
     if (site === 'tta') await httpBytes(client, baked, path.join(appRoot, siteName, 'src', 'public', baked));
     let authority;
     if (site === 'ffg') {
-        authority = postMigration ? await heroState()
+        authority = postMigration ? await heroState(options)
             : JSON.parse(await fs.readFile(path.join(uploads, 'hero', '.current.json'), 'utf8'));
         const legacy = authority.legacySelection ?? authority.generation;
-        assert(legacy);
-        for (const name of ['current-hero.webp', 'current-hero-og.webp']) {
-            await httpBytes(client, '/uploads/hero/' + legacy + '/' + name, path.join(uploads, 'hero', legacy, name));
+        if (!options.caseA) {
+            assert(legacy);
+            for (const name of ['current-hero.webp', 'current-hero-og.webp']) {
+                await httpBytes(client, '/uploads/hero/' + legacy + '/' + name, path.join(uploads, 'hero', legacy, name));
+            }
+            await expectStatus(await client('/uploads/hero/' + legacy + '/.source/current-source.jpg'),
+                404, 'historical private source');
         }
-        await expectStatus(await client('/uploads/hero/' + legacy + '/.source/current-source.jpg'),
-            404, 'historical private source');
     }
     if (!postMigration) {
         const { createMigrationRunner } = await core('database/migrations.js');
@@ -422,8 +442,11 @@ async function verifyHttp(postMigration) {
         assert.equal(inspectDb(historyRows).posts.length, 1);
         return;
     }
-    const state = await acceptedState();
+    const state = await acceptedState(options.edited);
     const page = await getText(client, '/post/' + published);
+    if (options.edited && site === 'tta') {
+        assert(page.includes(caseAArticleEdit) && page.includes(caseACaption), 'Predecessor article and media caption did not render');
+    }
     if (site === 'ffg') {
         const figures = [...page.matchAll(/<figure>\s*<a href="([^"]+)">\s*<img src="([^"]+)" alt="([^"]+)"[^>]*>\s*<\/a>\s*<figcaption>([^<]+)<\/figcaption>\s*<\/figure>/g)]
             .map(match => match.slice(1));
@@ -437,13 +460,15 @@ async function verifyHttp(postMigration) {
         const id = authority.current.generation;
         assert(home.includes('/uploads/hero/m1-' + id + '/current-hero.webp'), 'Managed hero missing from homepage');
         assert(home.includes('/uploads/hero/m1-' + id + '/current-hero-og.webp'), 'Managed social hero missing from homepage');
-        const directory = path.join(uploads, '.media', 'hero', id);
-        for (const name of Object.keys(authority.publications[id].variants)) {
-            await httpBytes(client, '/uploads/hero/m1-' + id + '/' + name, path.join(directory, name), true);
+        for (const generation of options.caseA ? Object.keys(authority.publications) : [id]) {
+            const directory = path.join(uploads, '.media', 'hero', generation);
+            const { variants, source } = authority.publications[generation];
+            for (const name of Object.keys(variants)) {
+                await httpBytes(client, '/uploads/hero/m1-' + generation + '/' + name, path.join(directory, name), true);
+            }
+            await expectStatus(await client('/uploads/hero/m1-' + generation + '/.source/current-source.' + source.extension,
+                { method: 'HEAD', headers: { 'if-none-match': '*' } }), 404, 'managed private source');
         }
-        const source = authority.publications[id].source.extension;
-        await expectStatus(await client('/uploads/hero/m1-' + id + '/.source/current-source.' + source,
-            { method: 'HEAD', headers: { 'if-none-match': '*' } }), 404, 'managed private source');
     }
     for (const [index, asset] of state.assets.entries()) {
         await httpBytes(client, asset.url, asset.file, index === 0);
@@ -457,6 +482,103 @@ async function verifyHttp(postMigration) {
     }
     announce('restored HTTP', { derivatives: state.assets.length, gallery: state.gallery.length,
         anonymousPublicRequests: true, editorLogin: true });
+}
+
+async function caseAState(edited) {
+    const { createMigrationRunner } = await core('database/migrations.js');
+    const ledger = createMigrationRunner().inspect(database);
+    assert.deepEqual(ledger.applied, [...baseline, ...forward]);
+    assert.deepEqual(ledger.pending, []);
+    const state = await acceptedState(edited);
+    const protectedRows = inspectDb(db => ({
+        historicalPosts: db.prepare('SELECT * FROM posts WHERE id <> ? ORDER BY id').all(state.post.id),
+        users: historyRows(db).users,
+        people: db.prepare('SELECT * FROM public_people ORDER BY id').all(),
+        authors: db.prepare('SELECT * FROM post_public_authors ORDER BY post_id, position').all(),
+        categories: db.prepare('SELECT * FROM post_categories ORDER BY post_id, category_id').all(),
+        mediaGrants: db.prepare("SELECT * FROM media_publications WHERE record_type = 'asset' ORDER BY id").all()
+    }));
+    assert.equal(protectedRows.historicalPosts.length, 1);
+    const legacyBytes = await fileDigest(path.join(uploads, 'historical.jpg'));
+    const authority = site === 'ffg' ? await heroState({ caseA: true, edited }) : null;
+    return { ledger, state, protectedRows, legacyBytes, authority };
+}
+
+function assertCaseAEdit(before, after, site, operation, generation) {
+    const prior = before.state;
+    const next = after.state;
+    const withoutEditTimes = ({ updated_at, modified_at, ...post }) => post;
+    const expected = withoutEditTimes(prior.post);
+    if (site === 'ffg') {
+        const gallery = JSON.parse(expected.body_gallery);
+        gallery.items[0].caption = caseACaption;
+        assert.deepEqual(next.gallery, gallery.items, 'Case A gallery changed beyond one caption');
+        assert.deepEqual(JSON.parse(next.post.body_gallery), gallery);
+        expected.body_gallery = next.post.body_gallery;
+    } else {
+        expected.body += caseAArticleEdit;
+        expected.captions = JSON.stringify([caseACaption]);
+    }
+    assert.deepEqual(withoutEditTimes(next.post), expected, 'Case A edit changed unexpected article fields');
+    assert.deepEqual(after.ledger, before.ledger, 'Case A edit changed the migration ledger');
+    assert.deepEqual(after.protectedRows, before.protectedRows, 'Case A edit changed protected database rows');
+    assert.equal(after.legacyBytes, before.legacyBytes, 'Case A edit changed legacy media');
+    assert.deepEqual(next.assets, prior.assets, 'Case A edit changed existing grants or media bytes');
+    assert.equal(next.operations.filter(row => row.id === operation).length, 1, 'Case A edit receipt is missing');
+    assert.deepEqual(next.operations.filter(row => row.id !== operation), prior.operations, 'Case A edit changed existing receipts');
+    const draftIds = new Set(prior.drafts.map(row => row.id));
+    assert.deepEqual(next.drafts.filter(row => draftIds.has(row.id)), prior.drafts, 'Case A edit changed existing drafts');
+    assert.deepEqual(next.drafts.filter(row => !draftIds.has(row.id)).map(row => row.operation_id),
+        site === 'ffg' ? [operation] : [], 'Case A edit created unexpected drafts');
+    if (site === 'ffg') {
+        const { publications, operations, current, legacySelection, revision } = after.authority;
+        assert.deepEqual(current, { kind: 'managed', generation });
+        assert.equal(legacySelection, before.authority.legacySelection);
+        assert.equal(revision, before.authority.revision + 1);
+        assert.deepEqual(Object.fromEntries(Object.entries(publications).filter(([id]) => id !== generation)),
+            before.authority.publications, 'Case A edit changed existing hero grants');
+        assert.deepEqual(Object.fromEntries(Object.entries(operations).filter(([id]) => id !== generation)),
+            before.authority.operations, 'Case A edit changed existing hero receipts');
+    }
+}
+
+async function verifyCaseA(edited, snapshot) {
+    const state = snapshot ?? await caseAState(edited);
+    await verifyHttp(true, { caseA: true, edited });
+    console.log(digest(JSON.stringify(state)));
+}
+
+async function editCaseA() {
+    const before = await caseAState(false);
+    const post = before.state.post;
+    const client = makeClient();
+    await login(client);
+    const page = await getText(client, `/admin/posts/${post.id}/edit`);
+    const operation = field(page, 'mediaOperationId');
+    const fields = {
+        _csrf: field(page, '_csrf'), mediaOperationId: operation, revisionToken: field(page, 'revisionToken'),
+        title: post.title, body: post.body, description: post.description, excerpt: post.excerpt,
+        created_at: post.created_at.slice(0, 10), 'authorIds[]': '1', 'authorPositions[]': '1', publisherId: '1'
+    };
+    if (site === 'ffg') {
+        fields.galleryDraftId = field(page, 'galleryDraftId');
+        fields.galleryDraftRevision = field(page, 'galleryDraftRevision');
+        fields.galleryKnownPhotos = '[]';
+        fields.bodyGalleryItems = JSON.stringify(before.state.gallery.map(({ id, alt, caption }, index) =>
+            ({ id, alt, caption: index === 0 ? caseACaption : caption })));
+    } else {
+        fields.body += caseAArticleEdit;
+        fields['captions[]'] = caseACaption;
+    }
+    const response = await expectStatus(await client(`/admin/dashboard/posts/${post.id}/update`,
+        { method: 'POST', body: form(fields) }), 302, 'publish Case A edit');
+    assert.equal(response.headers.get('location'), '/admin/dashboard');
+    const receipt = await (await expectStatus(await client(`/admin/media-operations/${operation}`), 200, 'Case A edit receipt')).json();
+    assert.equal(receipt.state, 'published');
+    const generation = site === 'ffg' ? await publishHero(client, 75) : null;
+    const after = await caseAState(true);
+    assertCaseAEdit(before, after, site, operation, generation);
+    await verifyCaseA(true, after);
 }
 
 async function faults() {
@@ -611,16 +733,18 @@ if (mode === '--self-test') {
     assert.equal(process.getuid(), 1001);
     assert.equal(process.getgid(), 1001);
     process.umask(0o077);
-    if (mode === 'seed' || mode === 'publish' || mode.startsWith('http-')) {
+    if (mode === 'seed' || mode === 'seed-case-a' || mode === 'publish' || mode.startsWith('http-') || mode.startsWith('case-a-')) {
         assert.match(process.env.RECOVERY_PASSWORD ?? '', /^[a-f0-9]{48}$/);
     }
     assert((option === undefined && observationRun === undefined) ||
         (option === '--observe-lifetime' && observationRun && site === 'ffg' && mode === 'publish'),
         'Unknown synthetic fixture option');
     const actions = { seed, migrate,
+        'seed-case-a': () => seed(true),
         publish: () => option ? observePublication(milestone => publish(makeClient(), milestone), observationRun) : publish(makeClient()),
         fingerprint: stateFingerprint,
         'http-pre': () => verifyHttp(false), 'http-post': () => verifyHttp(true),
+        'case-a-before': () => verifyCaseA(false), 'case-a-edit': editCaseA, 'case-a-after': () => verifyCaseA(true),
         'http-health': () => getText(makeClient(), '/health'), faults, 'fs-probe': fsProbe, capacity };
     assert(Object.hasOwn(actions, mode), 'Unknown synthetic fixture operation');
     await actions[mode]();
