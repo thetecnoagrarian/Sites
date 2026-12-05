@@ -122,6 +122,10 @@ one_writer() {
     local stdout_file="$scratch/writer-census.stdout"
     local stderr_file="$scratch/writer-census.stderr" stderr_present=no
     local context="site=$site stage=$stage expected=one-app-pid-O_RDWR-row"
+    local -a census_args=("$volume" writer-census)
+    if [[ "${functional_recovery:-no}" == yes ]]; then
+        context="site=$site stage=$stage expected=one-app-pid-O_RDWR-database-plus-owned-O_RDONLY-uploads"
+    fi
 
     if ! before=$(docker inspect --format "$format" "$container" 2>/dev/null); then
         fail "writer census $context classification=docker-inspect-before-failed census-exit=not-run"
@@ -136,12 +140,16 @@ one_writer() {
     [[ "$running" == true ]] ||
         fail "writer census $context classification=container-not-running-before census-exit=not-run"
     expected="[[$pid, 2]]"
+    if [[ "${functional_recovery:-no}" == yes ]]; then
+        census_args=("$volume" functional-writer-census "$pid")
+        expected="functional-writer-admitted:$pid"
+    fi
 
     (
         if { exec 3>"$stderr_file"; } 2>/dev/null; then
-            census "$volume" writer-census 2>&3 3>&-
+            census "${census_args[@]}" 2>&3 3>&-
         else
-            census "$volume" writer-census 2>/dev/null
+            census "${census_args[@]}" 2>/dev/null
         fi
     ) >"$stdout_file" || census_status=$?
     if after=$(docker inspect --format "$format" "$container" 2>/dev/null); then
@@ -196,7 +204,10 @@ one_writer() {
 writer_self_test() (
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/recovery-writer.XXXXXX")
     trap 'rm -rf -- "$scratch"' EXIT
+    python3 -c 'import runpy, sys; from pathlib import Path
+runpy.run_path(sys.argv[1])["functional_writer_identity_self_test"](Path(sys.argv[2]))' "$host_check" "$scratch"
     local id mock_before mock_after normal extra_output=no test_group=original site=ffg stage=pre-publication-startup
+    local functional_recovery=no attribution_replay=no truncated_result=no scan_fault=none
     printf -v id '%064d' 1
     normal="$id true 321"
     mock_before=$normal
@@ -214,15 +225,42 @@ writer_self_test() (
     }
 
     census() {
-        [[ "$1/$2" == synthetic/writer-census ]] || return 18
+        if [[ "$functional_recovery" == yes ]]; then
+            [[ "$*" == 'synthetic functional-writer-census 321' ]] || return 18
+        else
+            [[ "$*" == 'synthetic writer-census' ]] || return 18
+        fi
+        if [[ "$truncated_result" == yes ]]; then
+            printf 'functional-writer-admitted:%s' "$3"
+            return 0
+        fi
         python3 -c 'import json, runpy, sys
-rows = json.loads(sys.argv[2])
-if sys.argv[3] in ("valid", "unreadable", "unwritable"):
-    runpy.run_path(sys.argv[1])["emit_writer_census"](rows)
+path, payload, report, mode, pid, fault = sys.argv[1:]
+rows = json.loads(payload)
+host = runpy.run_path(path)
+if mode == "functional-writer-census":
+    calls = []
+    def scan(volume, *, detailed, bind_primary):
+        calls.append((str(volume), detailed, bind_primary))
+        if fault == "incomplete":
+            raise host["CensusIncomplete"]("synthetic census incomplete")
+        if fault == "unstable":
+            raise host["CensusUnstable"]("synthetic census unstable")
+        return [tuple(row) for row in rows]
+    main = host["main"]
+    main.__globals__["census"] = scan
+    sys.argv = [path, mode, "synthetic", pid]
+    status = main()
+    assert calls == [("synthetic", True, True)]
+    raise SystemExit(status)
+if report in ("valid", "unreadable", "unwritable"):
+    host["emit_writer_census"](rows)
 else:
-    print(json.dumps([(pid, access) for pid, access, _ in rows]))' "$host_check" "$rows" "$mock_report" || return "$?"
+    print(json.dumps([(pid, access) for pid, access, _ in rows]))' \
+            "$host_check" "$rows" "$mock_report" "$2" "${3:-}" "$scan_fault" || return "$?"
         case "$mock_report" in
             malformed) printf '{private-path-sentinel}\n' >&2 ;;
+            truncated) printf '["database"' >&2 ;;
             unexpected) printf '["private-path-sentinel"]\n' >&2 ;;
             unreadable)
                 rm -- "$scratch/writer-census.stderr"
@@ -303,6 +341,57 @@ else:
     test_group=extra; check 1 'diagnostic report invalid' '[[321, 0, "database"]]' 0 unexpected
     check 0 'Writer census passed' "$exact" 0 unwritable
     check 1 'diagnostic report unavailable' '[]' 0 unwritable
+
+    local mixed='[[321,0,"uploads"],[321,0,"uploads"],[321,2,"database"]]'
+    test_group=legacy-mixed
+    site=ffg
+    check 1 unexpected-normalized-census "$mixed"
+    local rows=$mixed mock_status=0 mock_report=valid result status=0
+    attribution_replay=yes
+    : > "$scratch/inspected"
+    result=$(check_writer synthetic synthetic ffg post-publication 2>&1) || status=$?
+    [[ "$status" == 1 && "$result" == 'Writer census failed: site=ffg stage=post-publication' ]] ||
+        fail 'attribution writer accepted mixed descriptors or lost its redacted failure'
+    printf 'Writer diagnostic control passed: legacy-mixed attribution ffg post-publication\n'
+    attribution_replay=no
+
+    functional_recovery=yes test_group=functional
+    check 0 'observed=functional-writer-admitted:321' "$exact"
+    check 0 'observed=functional-writer-admitted:321' "$mixed"
+    site=tta
+    for mock_report in missing malformed truncated unreadable unwritable; do
+        check 0 'observed=functional-writer-admitted:321' "$mixed" 0 "$mock_report"
+    done
+    local many='[[321,2,"database"],[321,0,"uploads"],[321,0,"uploads"],[321,0,"uploads"],[321,0,"uploads"],
+        [321,0,"uploads"],[321,0,"uploads"],[321,0,"uploads"],[321,0,"uploads"]]'
+    check 0 'observed=functional-writer-admitted:321' "$many"
+    check 1 '"omitted":2' "${many%]},[321,1,\"uploads\"]]"
+    check 1 unexpected-normalized-census '[[321,0,"uploads"]]'
+    local forbidden
+    for forbidden in '[321,0,"database"]' '[321,1,"database"]' '[321,2,"database"]' \
+        '[321,0,"wal"]' '[321,2,"shm"]' '[321,1,"journal"]' \
+        '[321,1,"uploads"]' '[321,2,"uploads"]' '[654,0,"uploads"]' \
+        '[321,0,"volume-root"]' '[321,null,"uploads"]' '[321,3,"uploads"]' \
+        '[321,false,"uploads"]' '[321,0,"unknown"]'; do
+        check 1 unexpected-normalized-census "${exact%]},$forbidden]"
+    done
+    check 1 census-process-failure "${exact%]},[321,0]]"
+    truncated_result=yes
+    check 1 unexpected-normalized-census "$exact"
+    truncated_result=no extra_output=yes
+    check 1 unexpected-normalized-census "$exact"
+    extra_output=no
+    for scan_fault in incomplete unstable; do
+        check 1 incomplete-process-enumeration "$exact"
+    done
+    scan_fault=none
+    check 1 census-process-failure "$exact" 19
+    mock_after="$id true 654"
+    check 1 application-pid-changed "$mixed"
+    mock_after="$id false 0"
+    check 1 container-not-running-after "$mixed"
+    mock_after="$(printf '%064d' 2) true 321"
+    check 1 container-id-changed "$mixed"
 )
 
 watchdog_notice() {
@@ -1051,7 +1140,7 @@ volume_path() {
 census() {
     local directory
     directory=$(volume_path "$1") || return 1
-    sudo -n python3 "$host_check" "${2:-census}" "$directory"
+    sudo -n python3 "$host_check" "${2:-census}" "$directory" "${@:3}"
 }
 containers_using() { docker ps -q --no-trunc --filter "volume=$1"; }
 quiescent() {

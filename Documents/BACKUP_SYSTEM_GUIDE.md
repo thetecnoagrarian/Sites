@@ -542,12 +542,25 @@ The owner approved `functional-recovery` for gallery candidate
 `caf607095dfa665fee61a375f3e1771937f825bd` on
 `dev/phase2-media-infrastructure-wip`. The manual suite uses the existing
 GitHub-hosted native AMD64 job and historical pin. The scope is limited to this
-candidate. The suite still requires exact `[[PID, 2]]` before and after
-publication, active-checkpoint refusal, restart prevention, complete zero-handle
-and mount checks, read-only backup capture, digest and archive verification,
-fresh private volumes, migration through `0004`, SQLite integrity and foreign
-keys, restored media and HTTP checks, Case B, forward recovery, and scoped cleanup
-for both sites. A failed or unavailable required check fails the qualification.
+candidate. Before and after publication for both sites, the owner-approved active
+writer gate requires a complete canonical census, an unchanged running
+application identity, and exactly one read-write descriptor owned by that
+application for the current `blog.db` device and inode. The primary identity
+must agree before, during, and after the census. An unlinked predecessor cannot
+qualify. Every additional descriptor must be a known read-only upload
+descriptor owned by the same process. The gate rejects extra database handles,
+sidecars, writable uploads, volume-root handles, other processes, unknown modes
+or categories, and malformed, incomplete, or unstable results. Active read-only
+upload counts no longer gate functional qualification. This observation cannot
+establish continuous writer exclusion or absence of resource leaks.
+
+Active-checkpoint refusal, exclusive mounts, restart prevention, stopped-site
+zero handles of every kind, read-only backup capture, digest and archive
+verification, fresh private volumes, migration through `0004`, SQLite integrity
+and foreign keys, restored media and HTTP checks, Case B, forward recovery, and
+scoped cleanup remain mandatory for both sites. A failed or unavailable required
+check fails the qualification. Full recovery and attribution-only suites retain
+exact `[[PID, 2]]` writer admission.
 
 The suite uses the existing synthetic publication fixture to exercise the
 65-photo FFG gallery and hero receipt without the lifetime protocol. FFG
@@ -557,8 +570,11 @@ recorded only after the functional rehearsal and resource cleanup succeed.
 Native functional qualification is pending.
 
 [Run #14](https://github.com/thetecnoagrarian/Sites/actions/runs/45966798220)
-failed exact post-publication writer admission on an earlier revision after a
-complete census found two additional read-only upload handles.
+on an earlier revision and [Run #30](https://github.com/thetecnoagrarian/Sites/actions/runs/47446375991)
+on the pinned candidate both failed exact post-publication writer admission.
+Each complete census found one read-write database handle and two read-only
+upload handles owned by the expected FFG process. The evidence has not
+demonstrated an application resource leak. All prior verdicts stand.
 [Run #27](https://github.com/thetecnoagrarian/Sites/actions/runs/47233783796)
 passed native application validation for the gallery candidate.
 [Run #28](https://github.com/thetecnoagrarian/Sites/actions/runs/47300372164)

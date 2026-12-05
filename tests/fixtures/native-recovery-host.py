@@ -566,8 +566,18 @@ def census_attempt_details(error):
     return {"phase": "within-sweep", "counts": counts}
 
 
+def primary_database_identity(volume):
+    try:
+        primary = (volume / "blog.db").lstat()
+    except OSError:
+        raise CensusIncomplete("Primary database identity unavailable") from None
+    if not stat.S_ISREG(primary.st_mode):
+        raise CensusIncomplete("Primary database is not a regular file")
+    return identity(primary)
+
+
 def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=None, experiment=False,
-                  owner_attempts=None):
+                  owner_attempts=None, bind_primary=False):
     require_host_procfs()
     volume = volume.resolve(strict=True)
     volume_id = identity(volume.stat())
@@ -623,16 +633,26 @@ def census_groups(volume, categorize=None, *, deadline=None, sweep_diagnostics=N
                     sweep_diagnostics.append({"mismatch": census_snapshot_changes(previous, observed)})
             previous = observed
         raise CensusUnstable("Descriptor census did not stabilize")
+    primary = primary_database_identity(volume) if bind_primary else None
     identities = publication_identities(volume, categorize)
+    if bind_primary and identities.get(primary) != "database":
+        raise CensusIncomplete("Primary database identity differs from the publication inventory")
     for process in PROC.iterdir():
         if process.name.isdecimal():
             # Most threads share an fd table. Count the same descriptor
             # identity only once per group, while inspecting each live task.
-            yield int(process.name), group_descriptors(process, identities, volume, volume_id, categorize)
+            found = group_descriptors(process, identities, volume, volume_id, categorize)
+            if bind_primary:
+                # Keep deleted database descriptors visible without treating them as the current primary.
+                found = {key: "stale-database" if category == "database" and key[1] != primary else category
+                         for key, category in found.items()}
+            yield int(process.name), found
+    if bind_primary and primary_database_identity(volume) != primary:
+        raise CensusIncomplete("Primary database identity changed during the census")
 
 
-def census(volume, *, detailed=False):
-    holders = [(pid, access, category) for pid, found in census_groups(volume)
+def census(volume, *, detailed=False, bind_primary=False):
+    holders = [(pid, access, category) for pid, found in census_groups(volume, bind_primary=bind_primary)
                for (_, _, access), category in found.items()]
     holders.sort(key=lambda handle: (handle[0], -1 if handle[1] is None else handle[1], handle[2]))
     return holders if detailed else [(pid, access) for pid, access, _ in holders]
@@ -1440,7 +1460,16 @@ def lifetime_scan(volume):
 
 WRITER_REPORT_ROWS = 8
 WRITER_REPORT_BYTES = 2048
-WRITER_CATEGORIES = {*DB_CATEGORIES.values(), "uploads", "volume-root"}
+WRITER_CATEGORIES = {*DB_CATEGORIES.values(), "uploads", "volume-root", "stale-database"}
+
+
+def functional_writer_admitted(holders, expected_pid):
+    primary = (expected_pid, os.O_RDWR, "database")
+    upload = (expected_pid, os.O_RDONLY, "uploads")
+    return holders.count(primary) == 1 and all(
+        row in (primary, upload) and type(row[0]) is int and type(row[1]) is int
+        for row in holders
+    )
 
 
 def emit_writer_census(holders):
@@ -1517,6 +1546,85 @@ def emit_writer_report(path, expected_pid):
         "omitted": len(rows) - len(sampled),
     }
     print("writer-census-report " + json.dumps(report, separators=(",", ":")))
+
+
+def functional_writer_identity_self_test(scratch):
+    volume = scratch / "volume"
+    uploads = volume / "uploads"
+    uploads.mkdir(parents=True)
+    database = volume / "blog.db"
+    database.touch()
+    image = uploads / "photo"
+    image.touch()
+    proc = scratch / "proc"
+    task = proc / "321"
+    (task / "fdinfo").mkdir(parents=True)
+    real_readlink = os.readlink
+    descriptors = []
+    replace_after_inspection = False
+
+    class Descriptor(NamedTuple):
+        name: str
+        fd: int
+        path: Path
+
+        def stat(self):
+            return os.fstat(self.fd)
+
+    def readlink(fd, *args, **kwargs):
+        if isinstance(fd, Descriptor):
+            return str(fd.path) + (" (deleted)" if fd.stat().st_nlink == 0 else "")
+        return real_readlink(fd, *args, **kwargs)
+
+    def group(process, identities, root, volume_id, categorize):
+        assert process == task
+        found = task_descriptors(task, None, identities, root, volume_id, categorize)
+        if replace_after_inspection:
+            database.unlink()
+            database.touch()
+        return found
+
+    def verdict():
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["host", "functional-writer-census", str(volume), "321"]), \
+                patch.object(sys, "stdout", out), patch.object(sys, "stderr", io.StringIO()), \
+                patch.object(os, "write"):
+            status = main()
+        return status, out.getvalue()
+
+    def add(file, path, access):
+        slot = str(file.fileno())
+        (task / "fdinfo" / slot).write_text(f"flags:\t{access:o}\n")
+        descriptors.append(Descriptor(slot, file.fileno(), path))
+
+    admitted = (0, "functional-writer-admitted:321\n")
+    with patch.dict(globals(), PROC=proc, require_host_procfs=lambda: None, group_descriptors=group,
+                    list_live=lambda *_args: descriptors), patch.object(os, "readlink", readlink), \
+            patch.object(os, "O_PATH", 0o10000000, create=True), database.open("r+b") as original:
+        add(original, database, os.O_RDWR)
+        assert verdict() == admitted, "The current primary was rejected"
+        database.unlink()
+        database.touch()
+        assert os.fstat(original.fileno()).st_nlink == 0
+        assert identity(os.fstat(original.fileno())) != identity(database.stat())
+        assert census(volume) == [(321, os.O_RDWR)], "Closure missed the unlinked database descriptor"
+        assert verdict() == (None, "[[321, 2]]\n"), "The unlinked predecessor must be reported and rejected"
+        assert census(volume, detailed=True, bind_primary=True) == [(321, os.O_RDWR, "stale-database")]
+        with database.open("r+b") as current, image.open("rb") as upload, image.open("rb") as second_upload:
+            add(current, database, os.O_RDWR)
+            assert verdict() == (None, "[[321, 2], [321, 2]]\n"), "The stale descriptor must still prevent admission"
+            del descriptors[0]
+            add(upload, image, os.O_RDONLY)
+            add(second_upload, image, os.O_RDONLY)
+            assert verdict() == admitted, "Read-only uploads prevented the valid primary from qualifying"
+            with patch.dict(globals(), publication_identities=lambda *_args: {}):
+                assert verdict() == (2, ""), "A missing primary inventory identity was not rejected"
+            replace_after_inspection = True
+            assert verdict() == (2, ""), "A primary replacement during the census was not rejected"
+            replace_after_inspection = False
+            database.unlink()
+            assert verdict() == (2, ""), "A missing primary was not rejected"
+    print("Functional writer identity controls passed: current database, stale handles, mixed descriptors, and primary changes")
 
 
 def expect_incomplete(check, message):
@@ -3261,7 +3369,8 @@ def self_test():
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("archive", "archive-truncation", "census", "writer-census", "writer-report", "census-self-test",
+    parser.add_argument("mode", choices=("archive", "archive-truncation", "census", "writer-census",
+                                             "functional-writer-census", "writer-report", "census-self-test",
                                              "census-experiment-result",
                                              "lifetime", "lifetime-scan", "lifetime-self-test",
                                              "tree", "db-digest", "verify-digest", "uploads", "private", "self-test"))
@@ -3336,9 +3445,19 @@ def main():
         except (CensusIncomplete, OSError, ValueError, IndexError, StopIteration) as error:
             print(f"Incomplete Linux handle census: {error}", file=sys.stderr)
             return 2
-    elif args.mode == "writer-census":
+    elif args.mode in ("writer-census", "functional-writer-census"):
         try:
-            emit_writer_census(census(args.path, detailed=True))
+            functional = args.mode == "functional-writer-census"
+            holders = census(args.path, detailed=True, bind_primary=functional)
+            if functional:
+                expected_pid = int(args.expected or "")
+                if not 0 < expected_pid < 2**31:
+                    return 1
+                # Decide from the complete census before emitting any bounded diagnostics.
+                if functional_writer_admitted(holders, expected_pid):
+                    print(f"functional-writer-admitted:{expected_pid}")
+                    return 0
+            emit_writer_census(holders)
         except CensusIncomplete:
             print("incomplete-process-enumeration", file=sys.stderr)
             return 2

@@ -422,16 +422,23 @@ function runRecoveryPhases(suite, fault, status, overrides = '') {
       esac
     }
     sudo() {
-      [[ "$1" == -n && "$*" == *' census /synthetic-volume' ]] || return 97
-      if [[ "$fault" == incomplete-closure && "$mock_removed" == yes ]]; then return 2; fi
-      if [[ "$fault" == surviving-handle ]]; then printf '[[321, 0]]\n'; else printf '[]\n'; fi
-    }
-    census() {
-      [[ "$2" == writer-census ]] || return 97
+      [[ "$1" == -n ]] || return 97
+      if [[ "$*" == *' census /synthetic-volume' ]]; then
+        if [[ "$fault" == incomplete-closure && "$mock_removed" == yes ]]; then return 2; fi
+        if [[ "$fault" == surviving-handle ]]; then printf '[[321, 0]]\n'; else printf '[]\n'; fi
+        return
+      fi
+      [[ "$2" == python3 && "$3" == "$host_check" && "$5" == /synthetic-volume ]] || return 97
+      if [[ "$functional_recovery" != yes ]]; then
+        [[ "$4" == writer-census && "$#" == 5 ]] || return 97
+        printf '[[321, 2]]\n'
+        return
+      fi
+      [[ "$4" == functional-writer-census && "$6" == 321 && "$#" == 6 ]] || return 97
       case "$fault" in
-        extra-upload-handles) printf '[[321, 0], [321, 0], [321, 2]]\n' ;;
+        writable-upload) printf '[[321, 2], [321, 2]]\n' ;;
         incomplete-writer) printf 'incomplete-process-enumeration\n' >&2; return 2 ;;
-        *) printf '[[321, 2]]\n' ;;
+        *) printf 'functional-writer-admitted:321\n' ;;
       esac
     }
     python3() { [[ "$2" == archive-truncation ]]; }
@@ -448,7 +455,7 @@ test('functional recovery selects both sites and uses canonical writer and closu
   const result = runRecoveryPhases('functional-recovery', 'none', 0);
   for (const site of ['ffg', 'tta']) {
     assert.match(result.stdout, new RegExp('HTTP fixture ' + site + ' publish[\\s\\S]*?' +
-      'stage=post-publication[\\s\\S]*?checkpoint ' + site + ' active[\\s\\S]*?' +
+      'stage=post-publication[^\\n]*observed=functional-writer-admitted:321[\\s\\S]*?checkpoint ' + site + ' active[\\s\\S]*?' +
       site.toUpperCase() + ' shutdown safety passed: after-stop[\\s\\S]*?' +
       site.toUpperCase() + ' shutdown safety passed: after-removal[\\s\\S]*?checkpoint ' + site + ' post[\\s\\S]*?' +
       'restore ' + site + ' pre synthetic-' + site + '-rollback[\\s\\S]*?' +
@@ -474,7 +481,7 @@ test('functional recovery rejects an unapproved target or ref before recovery op
 
 test('functional recovery fails closed on writer, closure, artifact, integrity, HTTP and cleanup failures', () => {
   for (const [fault, status, evidence] of [
-    ['extra-upload-handles', 1, /unexpected-normalized-census/],
+    ['writable-upload', 1, /unexpected-normalized-census/],
     ['incomplete-writer', 1, /census-classification=incomplete-process-enumeration/],
     ['active-checkpoint', 1, /checkpoint proceeded with an admitted publication writer/],
     ['restart', 1, /restart-policy-or-container-identity/],
@@ -491,6 +498,10 @@ test('functional recovery fails closed on writer, closure, artifact, integrity, 
     assert.match(result.stdout + result.stderr, evidence, fault);
     assert.match(result.stdout, /scoped cleanup/, fault);
     assert.doesNotMatch(result.stdout + result.stderr, /startup tta|FUNCTIONAL_NATIVE_AMD64_RECOVERY_VALIDATED/, fault);
+    if (fault === 'surviving-handle') {
+      assert.match(result.stderr, /after-stop surviving-publication-descriptors[\s\S]*after-removal surviving-publication-descriptors/);
+      assert.doesNotMatch(result.stdout, /checkpoint ffg post/);
+    }
   }
   const failedCleanup = runRecoveryPhases('functional-recovery', 'none', 1, 'cleanup_status=1');
   assert.match(failedCleanup.stdout, /HTTP fixture tta http-post/);
